@@ -16,25 +16,24 @@ class OllamaAgent(Agent):
             self.history.append({"role": "system", "content": instruction})
 
     def query(self, prompt: str) -> str:
-            """
-            Sends a message to the Ollama model, keeps full chat history,
-            and returns the model's response.
-            """
-            self.history.append({"role": "user", "content": prompt})
+        """
+        Sends a message to the Ollama model, keeps full chat history,
+        and returns the model's response.
+        """
+        self.history.append({"role": "user", "content": prompt})
 
-            try:
-                response = self.client.chat(
-                    model=self.model,
-                    messages=self.history,
-                    format="json",
-                )
-                answer = response["message"]["content"]
-                self.history.append({"role": "assistant", "content": answer})
-    
-                return answer
-            except Exception as e:
-                print(f"[ERRORE CLUSTER] Call failed on {self.model} {e}")
-                return ""
+        try:
+            response = self.client.chat(
+                model=self.model,
+                messages=self.history,
+            )
+            answer = response["message"]["content"]
+            self.history.append({"role": "assistant", "content": answer})
+
+            return answer
+        except Exception as e:
+            print(f"[ERRORE CLUSTER] Call failed on {self.model} {e}")
+            return ""
 
     def build_prompt(self, instruction):
         return super().build_prompt(instruction)
