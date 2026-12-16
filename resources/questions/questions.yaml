@@ -2,48 +2,66 @@ Categories:
   Search:
     S_01:
       Q: "In which facts can I find information about customers?"
+      Nodes:
+        - ["customers", "Customer_Customer"]
       GT:
         Format: Set
         Truth: ["Invoice", "Order"]
       Answer_Format: "Provide the answer as a list of the fact names (using the full URI)"
     S_01_D:
       Q: "In which facts can I find information about clients?"
+      Nodes:
+        - ["clients","Customer_Customer"]
       GT:
         Format: Set
         Truth: ["Invoice", "Order"] 
       Answer_Format: "Provide the answer as a list of the fact names (using the full URI)"
     S_02:
       Q: "Which facts can be analyzed by SKU and store together?"
+      Nodes:
+        - ["SKU", "Product_SKU"]
+        - ["store", "Store_Store"]
       GT:
         Format: Set
         Truth: ["Shop_Ticket"]
       Answer_Format: "Provide the answer as a list of the fact names (using the full URI)"
     S_02_D:
       Q: "Which facts can be analyzed by article and shop together?"
+      Nodes:
+        - ["article", "Product_SKU"]
+        - ["shop", "Store_Store"]
       GT:
         Format: Set
         Truth: ["Shop_Ticket"]
       Answer_Format: "Provide the answer as a list of the fact names (using the full URI)"
     S_03:
       Q: "Find the facts that can be analyzed from the point of view of countries."
+      Nodes:
+        - ["countries", "Geography_Country"]
       GT:
         Format: Set
         Truth: ["Historical_Order","Invoice", "Order", "Shop_Ticket", "Warehouse_Movement", "Warehouse_Stock", "Third_Party_Warehouse_Stock", "Traffic_Counter"]
       Answer_Format: "Provide the answer as a list of the fact names (using the full URI)"
     S_03_D:
       Q: "Find the facts that can be analyzed from the point of view of nations."
+      Nodes:
+        - ["nations", "Geography_Country"]
       GT:
         Format: Set
         Truth: ["Historical_Order","Invoice", "Order", "Shop_Ticket", "Warehouse_Movement", "Warehouse_Stock", "Third_Party_Warehouse_Stock", "Traffic_Counter"]
       Answer_Format: "Provide the answer as a list of the fact names (using the full URI)"
     S_04:
       Q: "I would like to analyze the agents' performances, which facts should I look at?"
+      Nodes:
+        - ["agents", "Agent_Agent"]
       GT:
         Format: Set
         Truth: ["Invoice","Order","Shop_Ticket"]
       Answer_Format: "Provide the answer as a list of the fact names (using the full URI)"
     S_04_D:
       Q: "I would like to analyze the performances of sales representatives, which facts should I look at?"
+      Nodes:
+        - ["sales representatives", "Agent_Agent"]
       GT:
         Format: Set
         Truth: ["Invoice","Order","Shop_Ticket"]
@@ -51,6 +69,8 @@ Categories:
 
     S_05:
       Q: "Which facts should I check to analyze sales of casual footwear?"
+      Nodes:
+        - ["casual footwear", "Product_Subtype", "Instance"]
       GT:
         Format: Set
         Truth: ["Shop_Ticket","Order","Invoice","Historical_Order"]
@@ -58,6 +78,8 @@ Categories:
 
     S_05_D:
       Q: "Which facts should I check to analyze t-shirts sales?"
+      Nodes:
+        - ["t-shirts", "Product_Subtype", "Instance"]
       GT:
         Format: Set
         Truth: ["Shop_Ticket","Order","Invoice","Historical_Order"]
@@ -66,78 +88,146 @@ Categories:
   Olap:
     O_01:
       Q: "Can I analyze invoices with reference to controllers?"
+      Nodes:
+        - ["invoices", "Invoice"]
+        - ["controllers", "Agent_Controller"]
       GT:
         Format: Binary
         Truth: "Yes"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_01_D:
       Q: "Can I analyze bills with reference to agent supervisors?"
+      Nodes:
+        - ["bills", "Invoice"]
+        - ["agent supervisors", "Agent_Controller"]
       GT:
         Format: Binary
         Truth: "Yes"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_02:
       Q: "Can I find the total quantities of shop tickets by area manager and category?"
+      Nodes:
+        - ["shop tickets", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["area manager", "Agent_Area_Manager"]
+        - ["category", "Product_Category"]
       GT:
         Format: Binary
         Truth: "Yes"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_02_D:
       Q: "Can I compute the total quantities of DOS stores sales by agent coordinators and product classifications?"
+      Nodes:
+        - ["DOS stores sales", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["agent coordinators", "Agent_Area_Manager"]
+        - ["product classifications", "Product_Category"]
       GT:
         Format: Binary
         Truth: "Yes"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_03:
       Q: "Can I aggregate quantities of shop tickets by area manager and category in 2025?"
+      Nodes:
+        - ["shop tickets", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["area manager", "Agent_Area_Manager"]
+        - ["category", "Product_Category"]
+        - ["2025", "Time_Year", "Instance"]
       GT:
         Format: Binary
         Truth: "Yes"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_03_D:
       Q: "Can I aggregate quantities of DOS stores sales by agent coordinators and product classifications in 2025?"
+      Nodes:
+        - ["DOS stores sales", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["agent coordinators", "Agent_Area_Manager"]
+        - ["product classifications", "Product_Category"]
+        - ["2025", "Time_Year", "Instance"]
       GT:
         Format: Binary
         Truth: "Yes"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_04:
       Q: "Can I aggregate quantities of shop tickets of the Disney Toons merchandise type by area manager and category?"
+      Nodes:
+        - ["shop tickets", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["Disney Toons merchandise type", "Order_Merchandise_Type", "Instance"]
+        - ["area manager", "Agent_Area_Manager"]
+        - ["category", "Product_Category"]
       GT:
         Format: Binary
         Truth: "No"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_04_D:
       Q: "Can I aggregate quantities of DOS stores sales of the Winter Sports Apparel assortment by agent coordinators and product classifications?"
+      Nodes:
+        - ["DOS stores sales", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["Winter Sports Apparel assortment", "Order_Merchandise_Type", "Instance"]
+        - ["agent coordinators", "Agent_Area_Manager"]
+        - ["product classifications", "Product_Category"]
       GT:
         Format: Binary
         Truth: "No"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_05:
       Q: "Can I aggregate quantities of shop tickets by warehouse countries and brands?"
+      Nodes:
+        - ["shop tickets", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["warehouse", "Warehouse_Warehouse"]
+        - ["countries", "Geography_Country"]
+        - ["brands", "Product_Brand"]
       GT:
         Format: Binary
         Truth: "No"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_05_D:
       Q: "Can I aggregate quantities of DOS stores sales by the nations where my logistic hubs are located and by product trademarks?"
+      Nodes:
+        - ["DOS stores sales", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["logistic hubs", "Warehouse_Warehouse"]
+        - ["nations", "Geography_Country"]
+        - ["product trademarks", "Product_Brand"]
       GT:
         Format: Binary
         Truth: "No"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_06:
       Q: "Can I aggregate quantities of shop tickets of the Disney Toons merchandise by warehouse countries and brands?"
+      Nodes:
+        - ["shop tickets", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["Disney Toons merchandise", "Order_Merchandise_Type", "Instance"]
+        - ["warehouse", "Warehouse_Warehouse"]
+        - ["countries", "Geography_Country"]
+        - ["brands", "Product_Brand"]
       GT:
         Format: Binary
         Truth: "No"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_06_D:
       Q: "Can I aggregate quantities of DOS stores sales of the Winter Sports Apparel assortment by the nations where my logistic hubs are located and by product trademarks?"
+      Nodes:
+        - ["DOS stores sales", "Shop_Ticket"]
+        - ["quantities", "Shop_Ticket_Quantity"]
+        - ["Winter Sports Apparel assortment", "Order_Merchandise_Type", "Instance"]
+        - ["logistic hubs", "Warehouse_Warehouse"]
+        - ["nations", "Geography_Country"]
+        - ["product trademarks", "Product_Brand"]
       GT:
         Format: Binary
         Truth: "No"
       Answer_Format: "Provide the answer as a 'Yes' or 'No', nothing more."
     O_07:
       Q: "If I'm aggregating data by store, which roll-up paths are available?"
+      Nodes:
+        - ["store", "Store_Store"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -148,6 +238,8 @@ Categories:
       Answer_Format: "Provide the answer as a list of the roll-up paths; each path should be an ordered list of attributes (using the full URIs), starting from the finest level up to the coarsest one."
     O_07_D:
       Q: "If I'm aggregating data by shopping center, which roll-up paths are available?"
+      Nodes:
+        - ["shopping center", "Store_Store"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -158,6 +250,8 @@ Categories:
       Answer_Format: "Provide the answer as a list of the roll-up paths; each path should be an ordered list of attributes (using the full URIs), starting from the finest level up to the coarsest one."
     O_08:
       Q: "If I'm aggregating data by customer, which roll-up paths are available?"
+      Nodes:
+        - ["customer", "Customer_Customer"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -165,6 +259,8 @@ Categories:
       Answer_Format: "Provide the answer as a list of the roll-up paths; each path should be an ordered list of attributes (using the full URIs), starting from the finest level up to the coarsest one."
     O_08_D:
       Q: "If I'm aggregating data by customer, which roll-up paths are available?"
+      Nodes:
+        - ["customer", "Customer_Customer"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -172,6 +268,8 @@ Categories:
       Answer_Format: "Provide the answer as a list of the roll-up paths; each path should be an ordered list of attributes (using the full URIs), starting from the finest level up to the coarsest one."
     O_09:
       Q: "If I'm aggregating data by year, which drill-down paths are available?"
+      Nodes:
+        - ["year", "Time_Year"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -180,6 +278,8 @@ Categories:
       Answer_Format: "Provide the answer as a list of the drill-down paths; each path should be an ordered list of attributes (using the full URIs), starting from the coarsest level down to the finest one."
     O_09_D:
       Q: "If I'm aggregating data by 12-months periods, which drill-down paths are available?"
+      Nodes:
+        - ["12-months periods", "Time_Year"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -188,6 +288,8 @@ Categories:
       Answer_Format: "Provide the answer as a list of the drill-down paths; each path should be an ordered list of attributes (using the full URIs), starting from the coarsest level down to the finest one."
     O_10:
       Q: "If I'm aggregating data by macro color, which drill-down paths are available?"
+      Nodes:
+        - ["macro color", "Product_Macro_Color"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -195,6 +297,8 @@ Categories:
       Answer_Format: "Provide the answer as a list of the drill-down paths; each path should be an ordered list of attributes (using the full URIs), starting from the coarsest level down to the finest one."
     O_10_D:
       Q: "If I'm aggregating data by groups of color, which drill-down paths are available?"
+      Nodes:
+        - ["groups of color", "Product_Macro_Color"]
       GT:
         Format: Set_Of_Lists
         Truth:
@@ -202,12 +306,18 @@ Categories:
       Answer_Format: "Provide the answer as a list of the drill-down paths; each path should be an ordered list of attributes (using the full URIs), starting from the coarsest level down to the finest one."
     O_11:
       Q: "Can I do a drill-across between invoices and warehouse movements?"
+      Nodes:
+        - ["invoices", "Invoice"]
+        - ["warehouse movements", "Warehouse_Movement"]
       GT:
         Format: Binary
         Truth: "Yes"
       Answer_Format: "Provide the answer as 'Yes' or 'No', nothing more."
     O_11_D:
       Q: "Can I do a drill-across between bills and logistic hub transfers?"
+      Nodes:
+        - ["bills", "Invoice"]
+        - ["logistic hub transfers", "Warehouse_Movement"]
       GT:
         Format: Binary
         Truth: "Yes"
@@ -216,12 +326,16 @@ Categories:
   Business_oriented:
     B_01:
       Q: "How do these facts, together, represent the end-to-end business process?"
+      Nodes:
+        []
       GT:
         Format: Open_Ended
         Truth: "The set of facts together represents the full retail value chain, from customer demand and sales generation in stores (Shop_Ticket, Traffic_Counter), through order management  (Order,  Historical_Order) and invoicing (Invoice), to inventory control and logistics (Warehouse_Movement, Warehouse_Stock, Third_Party_Warehouse_Stock), enabling analysis of performance, efficiency, and customer behavior across the end-to-end business process."
       Answer_Format: "Provide a concise business-oriented explanation; enclose the answer between quotes."
     B_02:
       Q: "Give me a business-oriented description of the order cube."
+      Nodes:
+        - ["order cube", "Order"]
       GT:
         Format: Open_Ended
         Truth: "The Order cube provides a comprehensive view of customer order activity, allowing the business to analyze sales by agent, customer, product, and time, while tracking financial aspects such as currency, merchandise type, order type, and season; its measures (Net_Value, Discount_Value, Quantity, and VAT_Value) support evaluating revenue generation, discount strategies, and overall sales effectiveness."
@@ -234,36 +348,54 @@ Categories:
     #   Answer_Format: "Provide a concise business-oriented explanation; enclose the answer between quotes."
     B_03:
       Q: "Which relationship holds between brands and product categories?"
+      Nodes:
+        - ["brands", "Product_Brand"]
+        - ["product categories", "Product_Category"]
       GT:
         Format: Binary
         Truth: "Many-To-Many" # relationship, because they are on different branches of the SKU hierarchy."
       Answer_Format: "Choose the answer between 'One-To-One', 'One-To-Many', 'Many-To-One', or 'Many-To-Many', do not add anything more."
     B_03_D:
       Q: "Which relationship holds between product trademarks and product classifications?"
+      Nodes:
+        - ["product trademarks", "Product_Brand"]
+        - ["product classifications", "Product_Category"]
       GT:
         Format: Binary
         Truth: "Many-To-Many" # relationship, because they are on different branches of the SKU hierarchy."
       Answer_Format: "Choose the answer between 'One-To-One', 'One-To-Many', 'Many-To-One', or 'Many-To-Many', do not add anything more."
     B_04:
       Q: "Which relationship holds between agents and controllers?"
+      Nodes: 
+        - ["agents", "Agent_Agent"]
+        - ["controllers", "Agent_Controller"]
       GT:
         Format: Binary
         Truth: "Many-To-Many" #-relationships, because there is a Multiple-Arc between them."
       Answer_Format: "Choose the answer between 'One-To-One', 'One-To-Many', 'Many-To-One', or 'Many-To-Many', do not add anything more."
     B_04_D:
       Q: "Which relationship holds between sales representatives and the people that periodically evaluate them?"
+      Nodes: 
+        - ["sales representatives", "Agent_Agent"]
+        - ["people that periodically evaluate them", "Agent_Controller"]
       GT:
         Format: Binary
         Truth: "Many-To-Many" #-relationships, because there is a Multiple-Arc between them."
       Answer_Format: "Choose the answer between 'One-To-One', 'One-To-Many', 'Many-To-One', or 'Many-To-Many', do not add anything more."
     B_05:
       Q: "Which relationship holds between brands and controllers?"
+      Nodes:
+        - ["brands", "Product_Brand"]
+        - ["controllers", "Agent_Controller"]
       GT:
         Format: Binary
         Truth: "Many-To-Many" #, because there is no direct arc between them."
       Answer_Format: "Choose the answer between 'One-To-One', 'One-To-Many', 'Many-To-One', or 'Many-To-Many', do not add anything more."
     B_05_D:
       Q: "Which relationship holds between product trademarks and the people that do periodical evaluations of sales representatives?"
+      Nodes:
+        - ["product trademarks", "Product_Brand"]
+        - ["people that do periodical evaluations of sales representatives", "Agent_Controller"]
       GT:
         Format: Binary
         Truth: "Many-To-Many" #, because there is no direct arc between them."
@@ -272,6 +404,7 @@ Categories:
   Test:
     T_01:
       Q: "Are there multiple measures with different names but same semantics? If so, which are them?"
+      Nodes: []
       GT:
         Format: Set_Of_Sets
         Truth:
@@ -282,18 +415,21 @@ Categories:
       Answer_Format: "Measures with different name but same semantics must be grouped into separate lists; provide all the lists you can find (if any)"
     T_02:
       Q: "Are there measures whose business meaning implies they should be non-additive, but their aggregation operators include the SUM operator? If so, which are them?"
+      Nodes: []
       GT:
         Format: Set
         Truth: ["Traffic_Counter_Peopletickets_ratio","Invoice_SellIn_Margin"]
       Answer_Format: "Provide the answer as a list of the measures (using the full URI)."
     T_02_D:
       Q: "Are there measures whose aggregation operators are inconsistent with their business meaning? If so, which are them?"
+      Nodes: []
       GT:
         Format: Set
         Truth: ["Traffic_Counter_Peopletickets_ratio","Invoice_SellIn_Margin"]
       Answer_Format: "Provide the answer as a list of the measures (using the full URI)."
     T_03:
       Q: "Are there any attributes that could be conformed across different facts but are modeled as separate, non-conformed hierarchies? If so, which are them?"
+      Nodes: []
       GT:
         Format: Set_Of_Sets
         Truth:
