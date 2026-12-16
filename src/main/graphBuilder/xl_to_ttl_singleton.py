@@ -1,689 +1,684 @@
+"""
+Indyco Builder export (Excel)  ->  Schema Graph (Turtle), version 3.
+
+Rewrite of xl_to_ttl_singleton.py / xl_to_ttl_singleton2.py. Instead of rebuilding node
+names by cutting strings ("Hierarchy_Attribute".split("_")), every reference found in the
+Excel (From Item ID, To Item ID, Conformed Hierarchy + Conformed Hierarchy Attribute) is
+resolved against the rows of the export, in three steps:
+
+  1. INDEX    every attribute row is indexed by (FactSchema Name, Item ID) and by
+              (FactSchema Name, Item Name).
+  2. RESOLVE  an attribute row that declares a conformed hierarchy is only an *alias*:
+              it is followed (recursively: conformed hierarchies can be nested) down to
+              the row that really defines the attribute. Exactly one node is created
+              for each defining row.
+  3. EMIT     nodes, then arcs. Arcs are rewritten on the resolved nodes; the copies of
+              a conformed hierarchy's inner arcs that the export repeats in every schema
+              using that hierarchy are dropped (after checking that the hierarchy that
+              owns them really declares them).
+
+Naming rules
+  * fact                  <Fact>
+  * measure               <Fact>_<Measure>       one node per cube, even if the name is the same
+  * attribute of a cube   <Fact>_<Attribute>
+  * conformed attribute   <ConformedHierarchy>_<Attribute>
+  * no node is created for a conformed hierarchy itself
+
+Usage
+  python xl_to_ttl_singleton3.py                         # FILENAME below / env FILENAME
+  python xl_to_ttl_singleton3.py --name TutorialIndyco
+  python xl_to_ttl_singleton3.py --excel path/to/export.xlsx --out path/to/file.ttl
+  python xl_to_ttl_singleton3.py --metadata none|excel|llm
+"""
+
+import argparse
+import logging
 import os
 import re
+import sys
 import unicodedata
+from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
 import pandas as pd
-from rdflib import Graph, Literal, Namespace
-from rdflib.namespace import RDF, RDFS, OWL, XSD
-import sys
-
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
-import utils
-from agents.GPTAgent import GPTAgent
+from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib.namespace import OWL, RDF, RDFS, XSD
 
 # ---------------------------------------------------------------------
-# CONFIG (modifica qui se serve)
+# CONFIG
 # ---------------------------------------------------------------------
-BASE = Path("/home")
-FILENAME = "TutorialIndyco"  # TutorialIndyco / amadori_dwh
+# Repository root: BASE_PATH if set (docker: /home or /llm4bi), otherwise derived from
+# the position of this file (<root>/src/main/graphBuilder/this_file.py).
+BASE = Path(os.getenv("BASE_PATH", Path(__file__).resolve().parents[3]))
+FILENAME = os.getenv("FILENAME", "DWateneo")  # TutorialIndyco / DWateneo / ...
+ONTOLOGY_VERSION = 0  # Model Graph merged into the output
+KG_VERSION = 0  # suffix of the output file
 
-EXCEL_FILE = BASE / "resources" / "input" / "indyco_export" / f"{FILENAME}.xlsx"
-ONTO_FILE = BASE / "resources" / "ontologies" / "LLM4BI_Ontology"
-OUTPUT_TTL = BASE / "output" / "ontologies" / f"LLM4BI_{FILENAME}"
+# Use the name of the role/alias as arc label when the export gives no label but the
+# information would otherwise be lost (see _add_role_labels).
+INFER_ROLE_LABELS = True
+# rdfs:label with the exact Excel name on every node (URIs lose accents/punctuation).
+ADD_LABELS = True
+# Keep conformed hierarchies / attributes that no fact can reach.
+KEEP_DISCONNECTED = False
+# Type the entry attribute of each conformed hierarchy as LLM4BI:ConformedHierarchyRoot
+# (the class exists in the Model Graph but is not part of the schema in the paper).
+MARK_HIERARCHY_ROOTS = False
 
-GRAPHDB_ENDPOINT = "http://127.0.0.1:7200"
-REPOSITORY = "test"
-
-RESOURCES_PATH = BASE / "resources"
-CREDENTIALS_FILE = RESOURCES_PATH / "credentials.yaml"
-PROMPT_FILE = BASE / "resources" / "input" / "prompts" / "metadata_enhancer_prompt.txt"
-CREDENTIALS = utils.load_yml(CREDENTIALS_FILE)
-VERSION = 2
-
-enhancer_instructions = ""
-with open(PROMPT_FILE, "r", encoding="utf-8") as f:
-    enhancer_instructions = f.read()
-
-# ---------------------------------------------------------------------
-# NAMESPACES / CONSTRAINTS
-# ---------------------------------------------------------------------
 LLM4BI = Namespace("http://www.foo.bar/LLM4BI/ontologies/LLM4BI#")
-LLM4BI_EXAMPLE = Namespace(f"http://www.foo.bar/LLM4BI/ontologies/LLM4BI_{FILENAME}#")
 
-ARCS_CONSTRAINTS = {
-    "Is Optional": LLM4BI.OptionalArc,
-    "Is Multiple": LLM4BI.MultipleArc,
-}
-NODE_CONSTRAINTS = {
+NODE_FLAGS = {
     "Is Shared": LLM4BI.isShared,
     "Is Descriptive": LLM4BI.isDescriptive,
     "Is Cross Dimensional": LLM4BI.isCrossDimensional,
-    # "Is Convergence": LLM4BI.isConvergence,
     "Is Optional": LLM4BI.isOptional,
 }
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s][%(levelname)s] %(name)s: %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("LLM4BI_ExcelParser_v3")
+
 
 # ---------------------------------------------------------------------
-# Builder class
+# TEXT HELPERS
 # ---------------------------------------------------------------------
-class OntologyBuilder:
-    def __init__(
-        self,
-        excel_path: Path,
-        ontology_ttl: Path,
-        output_ttl: Path,
-        graphdb_endpoint: str,
-        repository: str,
-    ):
+def remove_accents(s: str) -> str:
+    s = unicodedata.normalize("NFD", str(s))
+    return "".join(c for c in s if unicodedata.category(c) != "Mn")
+
+
+def clean_label(text: str) -> str:
+    """Excel name -> safe URI fragment (same convention as utils.clean_label)."""
+    text = remove_accents(text or "").strip()
+    text = re.sub(r"\s+", "_", text)
+    text = re.sub(r"[^0-9A-Za-z_]+", "", text)
+    return re.sub(r"_+", "_", text).strip("_")
+
+
+def pretty(text: str) -> str:
+    """Excel name as it should be shown (only whitespace is touched)."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def loose(text: str) -> str:
+    """Tolerant comparison key: accents, case and whitespace are ignored."""
+    s = re.sub(r"\s+", " ", remove_accents(text or "")).strip().lower()
+    return re.sub(r"\s*_\s*", "_", s)
+
+
+def is_truthy(value) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes", "y", "t", "x"}
+
+
+# ---------------------------------------------------------------------
+# DATA MODEL
+# ---------------------------------------------------------------------
+@dataclass(eq=False)
+class Item:
+    """An 'Attribute' row of the ATTRIBUTES sheet."""
+
+    schema: str  # FactSchema Name (a fact or the definition of a conformed hierarchy)
+    item_id: str  # Item ID, unique inside the schema
+    hierarchy: str  # local name of the hierarchy (role name, in a fact)
+    name: str  # Item Name
+    conformed: str  # Conformed Hierarchy ("" if the attribute is defined here)
+    conformed_attr: str  # Conformed Hierarchy Attribute
+    row: Dict[str, str]
+    owner: Optional["Item"] = None  # the item that really defines this attribute
+    uri: Optional[URIRef] = None
+
+
+@dataclass(eq=False)
+class Edge:
+    src: object  # Item, or the fact name (str) when the arc leaves the fact
+    dst: Item
+    label: str
+    optional: bool
+    multiple: bool
+    schema: str  # schema whose rows declare the edge
+    alias: Item  # the row of `schema` the edge points to (before resolution)
+    explicit: bool = True  # False for copies of arcs owned by another schema
+
+    def key(self):
+        return (id(self.src) if isinstance(self.src, Item) else self.src,
+                id(self.dst), loose(self.label), self.optional, self.multiple)
+
+
+class LooseIndex:
+    """Dictionary looked up with the exact key first and with a tolerant key
+    (accents / case / whitespace) as a fallback."""
+
+    def __init__(self):
+        self.exact: Dict[tuple, list] = defaultdict(list)
+        self.fuzzy: Dict[tuple, list] = defaultdict(list)
+
+    def add(self, key: tuple, value):
+        self.exact[key].append(value)
+        self.fuzzy[tuple(loose(k) for k in key)].append(value)
+
+    def get(self, key: tuple) -> list:
+        return self.exact.get(key) or self.fuzzy.get(tuple(loose(k) for k in key)) or []
+
+
+# ---------------------------------------------------------------------
+# BUILDER
+# ---------------------------------------------------------------------
+class SchemaGraphBuilder:
+    def __init__(self, excel_path: Path, ontology_ttl: Path, name: str,
+                 metadata: str = "excel", agent=None):
         self.excel_path = Path(excel_path)
         self.ontology_ttl = Path(ontology_ttl)
-        self.output_ttl = Path(output_ttl)
-        self.graphdb_endpoint = graphdb_endpoint
-        self.repository = repository
-        self.update_url = (
-            f"{self.graphdb_endpoint}/repositories/{self.repository}/statements"
-        )
+        self.metadata = metadata  # none | excel | llm
+        self.agent = agent
+        self.ns = Namespace(f"http://www.foo.bar/LLM4BI/ontologies/LLM4BI_{name}#")
 
-        # state used during build
-        self.conformed_hierarchies: Dict[str, Tuple[Optional[str], str]] = {}
-        self.latent_edges: Dict[str, Dict] = {}
-        self.conformed_attributes: Dict[str, str] = {}
+        self.descriptions: Dict[str, str] = {}  # loose(schema name) -> description
         self.facts: List[str] = []
-        self.agent = GPTAgent(
-            instruction=enhancer_instructions,
-            api_key=CREDENTIALS["gpt"]["api-key"],
-        )
-
-        # logger
-        self.logger = utils.setup_logger("LLM4BI_ExcelParser_FullyConnected")
+        self.hierarchies: List[str] = []  # schemas that define a conformed hierarchy
+        self.items: List[Item] = []
+        self.arc_rows: List[Dict[str, str]] = []
+        self.by_id = LooseIndex()  # (schema, Item ID)   -> [Item]
+        self.by_name = LooseIndex()  # (schema, Item Name) -> [Item]
+        self.roots: Dict[str, List[Item]] = defaultdict(list)  # hierarchy -> entry attributes
+        self.edges: List[Edge] = []
+        self.minted: Dict[str, object] = {}  # URI fragment -> identity that owns it
+        self.warnings: Dict[str, int] = defaultdict(int)
 
     # -------------------------
-    # Utilities
+    # logging
+    # -------------------------
+    def warn(self, kind: str, msg: str, limit: int = 10):
+        """Log the first `limit` warnings of each kind; the summary reports the totals."""
+        self.warnings[kind] += 1
+        if self.warnings[kind] <= limit:
+            logger.warning(f"[{kind}] {msg}")
+        elif self.warnings[kind] == limit + 1:
+            logger.warning(f"[{kind}] ... (more of the same, see final summary)")
+
+    # -------------------------
+    # 0. read the Excel
     # -------------------------
     @staticmethod
-    def remove_accents_str(s: str) -> str:
-        """Normalize and remove diacritics from a string."""
-        if s is None:
-            return ""
-        s = str(s)
-        s = unicodedata.normalize("NFD", s)
-        return "".join(c for c in s if unicodedata.category(c) != "Mn")
+    def _read_table(xl: pd.ExcelFile, sheet: str, marker: str) -> pd.DataFrame:
+        """Read a sheet whose header is the first row containing `marker`.
+        Values are kept EXACTLY as they are in the Excel (no strip): the Item IDs of the
+        export are consistent only if they are not altered."""
+        raw = xl.parse(sheet, header=None, dtype=str, keep_default_na=False)
+        hits = raw.index[raw.apply(lambda r: (r.str.strip() == marker).any(), axis=1)]
+        if len(hits) == 0:
+            raise ValueError(f"Sheet {sheet}: header row with '{marker}' not found")
+        body = raw.iloc[hits[0] + 1:].copy()
+        body.columns = [str(h).strip() for h in raw.iloc[hits[0]]]
+        return body.reset_index(drop=True)
 
-    # -------------------------
-    # Core parsing helpers
-    # -------------------------
-    def resolve_conformed_attribute(self, attribute_node: str) -> str:
-        """Resolve chained conformed attributes (follow mapping until leaf)."""
-        mapping = self.conformed_attributes
-        current = attribute_node
-        # follow mapping until no mapping exists
-        while current in mapping:
-            current = mapping[current]
-        return current
+    def _read_project(self, xl: pd.ExcelFile):
+        """PROJECT sheet: list of facts and of conformed hierarchies (+ descriptions)."""
+        raw = xl.parse("PROJECT", header=None, dtype=str, keep_default_na=False)
+        section, col_name, col_desc = None, None, None
+        for _, r in raw.iterrows():
+            cells = [c.strip() for c in r.tolist()]
+            if "Facts:" in cells:
+                section, col_name = "fact", None
+            elif "Conformed Hierarchies:" in cells:
+                section, col_name = "hierarchy", None
+            elif section and col_name is None and "Name" in cells:
+                col_name = cells.index("Name")
+                col_desc = cells.index("Description") if "Description" in cells else None
+            elif section and col_name is not None and cells[col_name]:
+                name = r.iloc[col_name]
+                (self.facts if section == "fact" else self.hierarchies).append(name)
+                if col_desc is not None and cells[col_desc]:
+                    self.descriptions[loose(name)] = cells[col_desc]
 
-    def _add_sample_values(self, graph: Graph, attribute_node, val: str):
-        for v in re.split(r"[;,]", val):
-            v = v.strip()
-            if v:
-                graph.add((attribute_node, LLM4BI.SampleValues, Literal(v)))
+    def load(self):
+        xl = pd.ExcelFile(self.excel_path)
+        self._read_project(xl)
+        attributes = self._read_table(xl, "ATTRIBUTES", "FactSchema Name")
+        self.measures = self._read_table(xl, "MEASURES", "FactSchema Name")
 
-    def parse_conformed_hierarchy_attribute(
-        self, graph: Graph, row: pd.Series, hierarchy: str
-    ) -> None:
-        """Parse a row that is an attribute belonging to a conformed hierarchy."""
-        # normalize all row values once
-        row = {k: self.remove_accents_str(v) for k, v in row.items()}
-
-        fact_table = row.get("FactSchema Name", "").strip()
-        item_name = row.get("Item Name", "").strip()
-        attribute_name = item_name
-        hier = row.get("Hierarchy", "").strip()
-        attribute_description = row.get("Description", "").strip()
-        from_item_id = row.get("From Item ID", "").strip()
-
-        attribute_node = utils.make_obj_uri(LLM4BI_EXAMPLE, hierarchy, attribute_name)
-        conformed_hierarchy = row.get("Conformed Hierarchy", "").strip()
-        conformed_hierarchy_attribute = row.get(
-            "Conformed Hierarchy Attribute", ""
-        ).strip()
-
-        # if attribute is mapped to a conformed attribute, record mapping
-        if conformed_hierarchy and conformed_hierarchy_attribute:
-            target = utils.make_obj_uri(
-                LLM4BI_EXAMPLE,
-                self.conformed_hierarchies[conformed_hierarchy][1],
-                conformed_hierarchy_attribute,
-            )
-            self.conformed_attributes[attribute_node] = target
-
-        from_node = (
-            utils.make_fact_uri(LLM4BI_EXAMPLE, fact_table)
-            if from_item_id == "FACT"
-            else utils.make_obj_uri(
-                LLM4BI_EXAMPLE, hierarchy, "_".join(from_item_id.split("_")[1:])
-            )
-        )
-
-        # if this attribute is actually the conformed hierarchy root declared earlier
-        if (
-            conformed_hierarchy in self.conformed_hierarchies
-            and conformed_hierarchy_attribute == item_name
-        ):
-            props = [
-                (prop, True)
-                for col, prop in NODE_CONSTRAINTS.items()
-                if utils.is_truthy(row.get(col, ""))
-            ]
-            self.latent_edges.setdefault(hier, {})[attribute_node] = (
-                from_node,
-                item_name,
-                conformed_hierarchy,
-                props,
-            )
-        else:
-            # otherwise add attribute node and metadata
-
-            # COMMENTED to avoid having it twice
-            # graph.add((attribute_node, RDF.type, LLM4BI.ConformedAttribute))
-            # if attribute_description:
-            #     graph.add(
-            #         (attribute_node, LLM4BI.Description, Literal(attribute_description))
-            #     )
-
-            # metadata properties
-            for col, prop in {
-                "Logical Name": LLM4BI.LogicalName,
-                "Description": LLM4BI.Description,
-                "Sample Values": LLM4BI.SampleValues,
-            }.items():
-                val = row.get(col, "").strip()
-                if col == "Sample Values" or col == "Description":
-                    enhance_or_provide = "Enhance" if val else "Provide"
-                    values = self.agent.query(
-                        f"Item: {row}. {enhance_or_provide} the {col}."
-                    )
-                    if col == "Sample Values":
-                        self._add_sample_values(graph, attribute_node, values)
-                    else:
-                        graph.add((attribute_node, prop, Literal(values)))
-                elif val:
-                    graph.add((attribute_node, prop, Literal(val)))
-
-            graph.add((from_node, LLM4BI.RollUpArc, attribute_node))
-
-            # node-level constraints
-            for col, prop in NODE_CONSTRAINTS.items():
-                if utils.is_truthy(row.get(col, "")):
-                    graph.add(
-                        (attribute_node, prop, Literal(True, datatype=XSD.boolean))
-                    )
-
-    def parse_arc(self, graph: Graph, row: pd.Series, hierarchy: str) -> None:
-        """Parse an arc / link row and add appropriate properties to the graph."""
-        fact_table = str(row.get("FactSchema Name", "")).strip()
-        label = str(row.get("Item Name", ""))
-        from_item_id = str(row.get("From Item ID", "")).strip()
-        src = (
-            "_".join(from_item_id.split("_")[1:]) if from_item_id != "FACT" else "FACT"
-        )
-        dst = "_".join(str(row.get("To Item ID", "")).strip().split("_")[1:])
-
-        attribute_node = utils.make_obj_uri(LLM4BI_EXAMPLE, hierarchy, src)
-        src_node = (
-            utils.make_fact_uri(LLM4BI_EXAMPLE, hierarchy)
-            if src == "FACT"
-            else attribute_node
-        )
-
-        dst_node = self.resolve_conformed_attribute(
-            utils.make_fact_uri(LLM4BI_EXAMPLE, hierarchy)
-            if dst == "FACT"
-            else utils.make_obj_uri(LLM4BI_EXAMPLE, hierarchy, dst)
-        )
-
-        standard_link = (
-            utils.make_link_uri(LLM4BI_EXAMPLE, hierarchy, label, dst)
-            if label
-            else LLM4BI.RollUpArc
-        )
-
-        # If arc defines root of conformed hierarchy
-        if from_item_id == "FACT":
-            prev = self.conformed_hierarchies.get(fact_table)
-            prev_second = prev[1] if isinstance(prev, tuple) and len(prev) > 1 else ""
-            self.conformed_hierarchies[fact_table] = (
-                attribute_node,
-                prev_second if label == "" else label,
-            )
-
-        # Build links, taking into account constraints
-        links = []
-        for col, prop in ARCS_CONSTRAINTS.items():
-            if utils.is_truthy(row.get(col, "")):
-                custom_prop = utils.make_link_uri(
-                    LLM4BI_EXAMPLE,
-                    fact_table,
-                    src if src != "FACT" else fact_table,
-                    dst,
-                )
-                graph.add((custom_prop, RDF.type, OWL.ObjectProperty))
-                graph.add((custom_prop, RDFS.subPropertyOf, prop))
-                links.append(custom_prop)
-
-        if not links:
-            links = [standard_link]
-            graph.add((standard_link, RDF.type, OWL.ObjectProperty))
-            graph.add((standard_link, RDFS.label, Literal(label)))
-            graph.add((standard_link, RDFS.subPropertyOf, LLM4BI.RollUpArc))
-
-        for link in links:
-            graph.add((src_node, link, dst_node))
-
-    def parse_attribute(self, graph: Graph, row: pd.Series) -> None:
-        """Parse attribute rows in fact tables (non-conformed)."""
-        row = {k: self.remove_accents_str(v) for k, v in row.items()}
-        fact_table = row.get("FactSchema Name", "").strip()
-        item_name = row.get("Item Name", "").strip()
-        attribute_name = item_name
-        attribute_description = row.get("Description", "").strip()
-        hier = row.get("Hierarchy", "").strip()
-        from_item_id = row.get("From Item ID", "").strip()
-
-        attribute_node = utils.make_obj_uri(LLM4BI_EXAMPLE, fact_table, attribute_name)
-        conformed_hierarchy = row.get("Conformed Hierarchy", "").strip()
-        conformed_hierarchy_attribute = row.get(
-            "Conformed Hierarchy Attribute", ""
-        ).strip()
-
-        # if this attribute claims a conformed mapping, store it for later
-        if conformed_hierarchy and conformed_hierarchy_attribute:
-            self.conformed_attributes[attribute_node] = utils.make_obj_uri(
-                LLM4BI_EXAMPLE,
-                self.conformed_hierarchies[conformed_hierarchy][1],
-                conformed_hierarchy_attribute,
-            )
-
-        from_node = (
-            utils.make_fact_uri(LLM4BI_EXAMPLE, fact_table)
-            if from_item_id in ("FACT", "") or conformed_hierarchy
-            else utils.make_obj_uri(
-                LLM4BI_EXAMPLE, fact_table, "_".join(from_item_id.split("_")[1:])
-            )
-        )
-
-        # if attribute links to a conformed hierarchy, record as latent edge to resolve later
-        if conformed_hierarchy and conformed_hierarchy in self.conformed_hierarchies:
-            props = [
-                (prop, True)
-                for col, prop in NODE_CONSTRAINTS.items()
-                if utils.is_truthy(row.get(col, ""))
-            ]
-            self.latent_edges.setdefault(fact_table, {})[attribute_node] = (
-                from_node,
-                item_name,
-                conformed_hierarchy,
-                props,
-            )
-        else:
-            # otherwise add attribute and metadata
-            graph.add((attribute_node, RDF.type, LLM4BI.Attribute))
-            graph.add((from_node, LLM4BI.RollUpArc, attribute_node))
-            if attribute_description:
-                graph.add(
-                    (attribute_node, LLM4BI.Description, Literal(attribute_description))
-                )
-
-            for col, prop in {
-                "Logical Name": LLM4BI.LogicalName,
-                "Description": LLM4BI.Description,
-                "Sample Values": LLM4BI.SampleValues,
-                # "Notes": LLM4BI.Notes,
-            }.items():
-                val = row.get(col, "").strip()
-                if col == "Sample Values" or col == "Description":
-                    enhance_or_provide = "Enhance" if val else "Provide"
-                    values = self.agent.query(
-                        f"Item: {row}. {enhance_or_provide} the {col}."
-                    )
-                    if col == "Sample Values":
-                        self._add_sample_values(graph, attribute_node, values)
-                    else:
-                        graph.add((attribute_node, prop, Literal(values)))
-                elif val:
-                    graph.add((attribute_node, prop, Literal(val)))
-            for col, prop in NODE_CONSTRAINTS.items():
-                if utils.is_truthy(row.get(col, "")):
-                    graph.add(
-                        (attribute_node, prop, Literal(True, datatype=XSD.boolean))
-                    )
-
-    # -------------------------
-    # High-level build steps
-    # -------------------------
-    def build_conformed_hierarchies(
-        self, graph: Graph, attributes_df: pd.DataFrame
-    ) -> None:
-        """
-        Two-pass approach similar to original:
-         - first pass: identify conformed hierarchy roots and set placeholders
-         - second pass: add nodes/arcs and collect latent edges
-        """
-        # initialize conformed_hierarchies keys with their internal names
-        unique_conformed = [
-            self.remove_accents_str(h)
-            for h in attributes_df["Conformed Hierarchy"].dropna().unique().tolist()
-            if h != ""
-        ]
-        self.conformed_hierarchies = {h: "" for h in unique_conformed}
-        # First quick pass to set internal names
-        for hierarchy in list(self.conformed_hierarchies.keys()):
-            df = attributes_df[attributes_df["FactSchema Name"] == hierarchy]
-            if df.empty:
+        for row in attributes.to_dict("records"):
+            if not row["FactSchema Name"].strip():
                 continue
-            internal = str(df["Hierarchy"].iloc[0]).strip()
-            self.conformed_hierarchies[hierarchy] = (None, internal)
+            kind = row.get("Item Type", "").strip()
+            if kind == "Attribute":
+                item = Item(
+                    schema=row["FactSchema Name"], item_id=row["Item ID"],
+                    hierarchy=row["Hierarchy"], name=row["Item Name"],
+                    conformed=row.get("Conformed Hierarchy", ""),
+                    conformed_attr=row.get("Conformed Hierarchy Attribute", ""), row=row,
+                )
+                self.items.append(item)
+                self.by_id.add((item.schema, item.item_id), item)
+                self.by_name.add((item.schema, item.name), item)
+            elif kind == "Arc":
+                self.arc_rows.append(row)
+            else:
+                self.warn("unknown-item-type", f"{row['FactSchema Name']}: '{kind}'")
 
-        # Build nodes and record latent edges
-        for hierarchy, _ in list(self.conformed_hierarchies.items()):
-            self.logger.info(f"Building conformed hierarchy: {hierarchy}")
-            df = attributes_df[attributes_df["FactSchema Name"] == hierarchy]
-            if df.empty:
+        # A schema is a conformed hierarchy if PROJECT says so or if some attribute refers
+        # to it; every other schema is a fact. (The old scripts only used the second test:
+        # a conformed hierarchy that nobody uses became a fact.)
+        known_h = {loose(h) for h in self.hierarchies}
+        known_f = {loose(f) for f in self.facts}
+        for it in self.items:
+            if it.conformed.strip() and loose(it.conformed) not in known_h:
+                known_h.add(loose(it.conformed))
+        self.hierarchy_keys = known_h
+        for it in self.items:
+            if loose(it.schema) not in known_h and loose(it.schema) not in known_f:
+                known_f.add(loose(it.schema))
+                self.facts.append(it.schema)
+        self.fact_keys = known_f - known_h
+        self.facts = [f for f in dict.fromkeys(self.facts) if loose(f) in self.fact_keys]
+
+        logger.info(f"{self.excel_path.name}: {len(self.facts)} facts, "
+                    f"{len(known_h)} conformed hierarchies, {len(self.items)} attribute "
+                    f"rows, {len(self.arc_rows)} arc rows, {len(self.measures)} measure rows")
+
+    def is_hierarchy(self, schema: str) -> bool:
+        return loose(schema) in self.hierarchy_keys
+
+    # -------------------------
+    # 1-2. resolve references
+    # -------------------------
+    def find_item(self, schema: str, item_id: str) -> Optional[Item]:
+        found = self.by_id.get((schema, item_id))
+        if not found:
+            self.warn("dangling-item-id", f"{schema}: item '{item_id}' does not exist")
+            return None
+        if len(found) > 1:
+            self.warn("ambiguous-item-id", f"{schema}: {len(found)} items match '{item_id}'")
+        return found[0]
+
+    def resolve(self, item: Item, _path: Tuple[Item, ...] = ()) -> Item:
+        """Follow 'Conformed Hierarchy' / 'Conformed Hierarchy Attribute' down to the
+        item that defines the attribute (conformed hierarchies can be nested)."""
+        if item.owner is not None:
+            return item.owner
+        owner = item
+        if item.conformed.strip():
+            target = self.by_name.get((item.conformed, item.conformed_attr))
+            if not target:
+                self.warn("dangling-conformed-ref",
+                          f"{item.schema}/{item.item_id}: '{item.conformed_attr}' not found "
+                          f"in conformed hierarchy '{item.conformed}'; kept as local attribute")
+            elif target[0] is item or target[0] in _path:
+                self.warn("conformed-cycle", f"{item.schema}/{item.item_id}")
+            else:
+                if len(target) > 1:
+                    self.warn("ambiguous-conformed-ref",
+                              f"{item.schema}/{item.item_id}: {len(target)} attributes named "
+                              f"'{item.conformed_attr}' in '{item.conformed}'")
+                owner = self.resolve(target[0], _path + (item,))
+        item.owner = owner
+        return owner
+
+    # -------------------------
+    # URIs
+    # -------------------------
+    def mint(self, identity, *candidates: str) -> URIRef:
+        """First candidate fragment not already taken by a different identity."""
+        candidates = [c for c in candidates if c] or ["unnamed"]
+        n = 1
+        while True:
+            for cand in candidates if n == 1 else [f"{candidates[-1]}_{n}"]:
+                if self.minted.setdefault(cand, identity) == identity:
+                    if cand != candidates[0]:
+                        self.warn("uri-clash", f"'{candidates[0]}' already used: '{cand}' "
+                                               f"used instead")
+                    return self.ns[cand]
+            n += 1
+
+    def fact_uri(self, fact: str) -> URIRef:
+        return self.mint(("schema", loose(fact)), clean_label(fact))
+
+    def item_uri(self, owner: Item) -> URIRef:
+        if owner.uri is None:
+            prefix = clean_label(owner.schema)  # cube name or conformed hierarchy name
+            owner.uri = self.mint(
+                owner,
+                f"{prefix}_{clean_label(owner.name)}",
+                # two attributes with the same name in the same schema
+                f"{prefix}_{clean_label(owner.hierarchy)}_{clean_label(owner.name)}",
+            )
+        return owner.uri
+
+    def measure_uri(self, fact: str, name: str) -> URIRef:
+        base = f"{clean_label(fact)}_{clean_label(name)}"
+        # "_measure" only if an attribute of the same cube has the same name
+        return self.mint(("measure", loose(fact), loose(name)), base, f"{base}_measure")
+
+    # -------------------------
+    # 3a. collect arcs
+    # -------------------------
+    def collect_edges(self):
+        raw: List[Edge] = []
+
+        def add(schema: str, src_id: str, alias: Optional[Item], label="", opt=False,
+                mul=False):
+            if alias is None:
+                return
+            dst = self.resolve(alias)
+            if src_id.strip() == "FACT":
+                if self.is_hierarchy(schema):
+                    # Entry point of a conformed hierarchy: there is no fact to start
+                    # from and no node is created for the hierarchy itself.
+                    if dst not in self.roots[loose(schema)]:
+                        self.roots[loose(schema)].append(dst)
+                    return
+                src = schema
+            else:
+                src_item = self.find_item(schema, src_id)
+                if src_item is None:
+                    return
+                src = self.resolve(src_item)
+            # The arc belongs to this schema if it touches the fact or an attribute the
+            # schema defines; otherwise it is the copy of an arc of a conformed hierarchy.
+            explicit = isinstance(src, str) or loose(src.schema) == loose(schema) \
+                or loose(dst.schema) == loose(schema)
+            raw.append(Edge(src, dst, pretty(label), opt, mul, schema, alias, explicit))
+
+        # "From Item ID" of the attribute rows: plain roll-up arcs
+        for it in self.items:
+            if it.row.get("From Item ID", "").strip():
+                add(it.schema, it.row["From Item ID"], it)
+        # 'Arc' rows: labelled / optional / multiple arcs and additional parents
+        for row in self.arc_rows:
+            schema = row["FactSchema Name"]
+            if not row.get("From Item ID", "").strip() or not row.get("To Item ID", "").strip():
+                self.warn("incomplete-arc", f"{schema}: arc without From/To Item ID")
                 continue
-            internal = str(df["Hierarchy"].iloc[0]).strip()
-            # set final internal name (in case)
-            self.conformed_hierarchies[hierarchy] = (None, internal)
+            add(schema, row["From Item ID"], self.find_item(schema, row["To Item ID"]),
+                row.get("Item Name", ""), is_truthy(row.get("Is Optional", "")),
+                is_truthy(row.get("Is Multiple", "")))
 
-            root_node = utils.make_fact_uri(LLM4BI_EXAMPLE, hierarchy)
-            graph.add((root_node, RDF.type, LLM4BI.ConformedAttribute))
-            if hierarchy == "Warehouse":
-                graph.add(
-                    (
-                        root_node,
-                        LLM4BI.Description,
-                        Literal("The warehouse (or hub) where a product is stored."),
-                    )
-                )
-            for _, row in df.iterrows():
-                if row.get("Item Type", "").strip() == "Attribute":
-                    self.parse_conformed_hierarchy_attribute(graph, row, internal)
-                else:
-                    self.parse_arc(graph, row, internal)
+        owned = [e for e in raw if e.explicit]
+        if INFER_ROLE_LABELS:
+            self._add_role_labels(owned)
 
-        # Resolve latent edges (link attributes to resolved conformed nodes)
-        self._resolve_latent_edges(graph, self.latent_edges)
+        # Copies must be declared by the hierarchy that owns them; if one is not, the
+        # information exists only in the copy and the arc is kept.
+        declared = {(id(e.src), id(e.dst)) for e in owned if isinstance(e.src, Item)}
+        for e in raw:
+            if not e.explicit and (id(e.src), id(e.dst)) not in declared:
+                self.warn("arc-only-in-copy",
+                          f"{e.schema}: {e.src.schema}/{e.src.name} -> {e.dst.schema}/"
+                          f"{e.dst.name} is not declared by the hierarchy that owns it")
+                owned.append(e)
 
-    def build_fact_tables(self, graph: Graph, attributes_df: pd.DataFrame) -> None:
-        """Build fact table roots, attributes and arcs, then resolve latent edges."""
-        self.latent_edges = {}
-        for fact in self.facts:
-            df = attributes_df[attributes_df["FactSchema Name"] == fact]
-            root_node = utils.make_fact_uri(LLM4BI_EXAMPLE, fact)
-            graph.add((root_node, RDF.type, LLM4BI.Fact))
+        seen = set()
+        for e in owned:
+            if e.key() not in seen:
+                seen.add(e.key())
+                self.edges.append(e)
 
-            graph.add(
-                (
-                    root_node,
-                    LLM4BI.Description,
-                    Literal(
-                        self.project_info.loc[
-                            self.project_info["Name"] == fact, "Description"
-                        ].iloc[0]
-                    ),
-                )
-            )
-
-            # descr = self.project_info.loc[
-            #             self.project_info["Name"] == fact, "Description"
-            #         ].iloc[0]
-            # enhance_or_provide = "Enhance" if descr else "Provide"
-            # values = self.agent.query(
-            #     f"Item: {row}. {enhance_or_provide} the Description."
-            # )
-            # graph.add((attribute_node, prop, Literal(values)))
-
-            for _, row in df.iterrows():
-                if row.get("Item Type", "").strip() == "Attribute":
-                    self.parse_attribute(graph, row)
-                else:
-                    self.parse_arc(graph, row, fact)
-
-        self._resolve_latent_edges(graph, self.latent_edges)
-
-    def _resolve_latent_edges(
-        self, graph: Graph, latent_edges: Dict[str, Dict]
-    ) -> None:
+    def _add_role_labels(self, edges: List[Edge]):
+        """An attribute that is conformed is replaced by the shared node, so the name it
+        had in the cube disappears. When the export gives no label to the arc, that name
+        is used as label in the two cases in which it carries information:
+          a) the alias is named differently from the conformed attribute
+             (e.g. 'Anno Rilevazione' -> Tempo/Anno);
+          b) the same source reaches the same conformed attribute through different
+             hierarchies, i.e. with different roles (e.g. the hierarchies 'Impegno' and
+             'Prenotazione' both end on Tempo/Giorno): the hierarchy name is the role.
         """
-        For every latent edge group, find the conformed node that matches closest to the root
-        and connect the previous attribute to that resolved conformed attribute.
-        """
-        for index, row in latent_edges.items():
-            # distinct conformed hierarchies for this group
-            conformed_hierarchies_for_hierarchy = list(
-                {elem[2] for elem in row.values()}
-            )
-            for conformed_hierarchy in conformed_hierarchies_for_hierarchy:
-                if index == "Invoice" and conformed_hierarchy == "Customer":
-                    print("HELLO")
-                nodes = [
-                    elem[1] for elem in row.values() if elem[2] == conformed_hierarchy
-                ]
-                conformed_nodes = [
-                    utils.make_obj_uri(
-                        LLM4BI_EXAMPLE,
-                        self.conformed_hierarchies[conformed_hierarchy][1],
-                        node,
-                    )
-                    for node in nodes
-                ]
-
-                # find the closest conformed node and the corresponding original node
-                conformed_hierarchy_node, distance, original_node = (
-                    utils.closest_to_node_to_root_tree(
-                        graph,
-                        conformed_nodes,
-                        utils.make_fact_uri(LLM4BI_EXAMPLE, conformed_hierarchy),
-                        nodes,
-                        LLM4BI.RollUpArc,
-                    )
-                )
-
-                # link previous attribute to resolved conformed attribute
-                test_uri = utils.make_obj_uri(LLM4BI_EXAMPLE, index, original_node)
-                previous_attribute = row[test_uri]
-                predecessor = previous_attribute[0]
-                dest = self.resolve_conformed_attribute(conformed_hierarchy_node)
-                props = row.get(
-                    utils.make_obj_uri(LLM4BI_EXAMPLE, index, original_node)
-                )[3]
-                if props:
-                    for prop, value in props:
-                        graph.add((dest, prop, Literal(value, datatype=XSD.boolean)))
-                graph.add(
-                    (
-                        predecessor,
-                        LLM4BI.RollUpArc,
-                        dest,
-                    )
-                )
-
-    def parse_measures(self, graph: Graph, excel_file: pd.ExcelFile) -> None:
-        measures_tuples = utils.extract_heads(excel_file.parse("MEASURES"))
-        for _, row in measures_tuples.iterrows():
-            row = {k: self.remove_accents_str(v) for k, v in row.items()}
-            fact_table = row.get("FactSchema Name", "").strip()
-            fact_node = utils.make_fact_uri(LLM4BI_EXAMPLE, fact_table)
-            attribute_name = row.get("Item Name", "").strip()
-            attribute_description = row.get("Description", "").strip()
-
-            attribute_node = utils.make_obj_uri(
-                LLM4BI_EXAMPLE, fact_table, attribute_name
-            )
-            graph.add((attribute_node, RDF.type, LLM4BI.Measure))
-            graph.add((fact_node, LLM4BI.RollUpArc, attribute_node))
-
-            agg_notes = row.get("Aggregation notes", "").strip()
-            if agg_notes:
-                for level in agg_notes.split(","):
-                    graph.add(
-                        (
-                            attribute_node,
-                            LLM4BI.AggregationOperator,
-                            Literal(level.strip()),
-                        )
-                    )
-
-            # if attribute_description:
-            #     graph.add(
-            #         (attribute_node, LLM4BI.Description, Literal(attribute_description))
-            #     )
-
-            for col, prop in {
-                "Description": LLM4BI.Description,
-                "Sample Values": LLM4BI.SampleValues,
-            }.items():
-                val = row.get(col, "").strip()
-                if col == "Sample Values" or col == "Description":
-                    enhance_or_provide = "Enhance" if val else "Provide"
-                    values = self.agent.query(
-                        f"Item: {row}. {enhance_or_provide} the {col}."
-                    )
-                    if col == "Sample Values":
-                        self._add_sample_values(graph, attribute_node, values)
-                    else:
-                        graph.add((attribute_node, prop, Literal(values)))
-                elif val:
-                    graph.add((attribute_node, prop, Literal(val)))
-
-    def extract_name_description(self, df: pd.DataFrame) -> pd.DataFrame:
-        # 1. Trova la riga header (contiene Name e Description)
-        header_mask = df.apply(
-            lambda row: (
-                row.astype(str).str.strip().eq("Name").any()
-                and row.astype(str).str.strip().eq("Description").any()
-            ),
-            axis=1,
-        )
-
-        if not header_mask.any():
-            raise ValueError("Header row with 'Name' and 'Description' not found")
-
-        header_row = df.index[header_mask][0]
-
-        # 2. Costruisci un nuovo DataFrame con header corretto
-        data = df.iloc[header_row + 1 :].copy()
-        data.columns = df.iloc[header_row].astype(str).str.strip()
-
-        # 3. Tieni solo Name e Description
-        data = data[["Name", "Description"]]
-
-        # 4. Stop alla prima riga completamente vuota
-        stop_idx = data.isna().all(axis=1)
-        if stop_idx.any():
-            data = data.loc[: stop_idx.idxmax() - 1]
-
-        # 5. Pulisci righe vuote
-        data = data.dropna(subset=["Name"], how="any")
-
-        return data.reset_index(drop=True)
+        groups = defaultdict(list)
+        for e in edges:
+            src = id(e.src) if isinstance(e.src, Item) else e.src
+            groups[(e.schema, src, id(e.dst))].append(e)
+        for group in groups.values():
+            roles = {loose(e.alias.hierarchy) for e in group}
+            for e in group:
+                if e.label or e.alias is e.dst:
+                    continue
+                if loose(e.alias.name) != loose(e.dst.name):
+                    e.label = pretty(e.alias.name)
+                elif len(roles) > 1:
+                    e.label = pretty(e.alias.hierarchy)
 
     # -------------------------
-    # Orchestration
+    # 3b. write the graph
     # -------------------------
+    def _connected_to_facts(self) -> set:
+        """ids of the attribute nodes linked (in any direction) to at least one fact."""
+        adj = defaultdict(set)
+        start = set()
+        for e in self.edges:
+            if isinstance(e.src, Item):
+                adj[id(e.src)].add(id(e.dst))
+                adj[id(e.dst)].add(id(e.src))
+            else:
+                start.add(id(e.dst))
+        seen, stack = set(start), list(start)
+        while stack:
+            for nxt in adj[stack.pop()]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    def _describe(self, graph: Graph, node: URIRef, row: Dict[str, str],
+                  columns: Dict[str, URIRef]):
+        """Logical name / description / sample values, according to self.metadata."""
+        for col, prop in columns.items():
+            val = pretty(row.get(col, ""))
+            if col in ("Description", "Sample Values"):
+                if self.metadata == "none":
+                    continue
+                if self.metadata == "llm":
+                    val = self._enhance(row, col, val)
+            if not val:
+                continue
+            if col == "Sample Values":
+                for v in re.split(r"[;,]", val):
+                    if v.strip():
+                        graph.add((node, prop, Literal(v.strip())))
+            else:
+                graph.add((node, prop, Literal(val)))
+
+    def _enhance(self, row: Dict[str, str], col: str, val: str) -> str:
+        item = {k: v for k, v in row.items() if str(v).strip()}
+        answer = self.agent.query(
+            f"Item: {item}. {'Enhance' if val else 'Provide'} the {col}.")
+        if hasattr(self.agent, "reset"):
+            self.agent.reset()  # one independent request per item, no growing history
+        return pretty(answer)
+
     def build_graph(self) -> Graph:
-        """Main entry: read excel, prepare lists and build the RDF graph."""
-        g = Graph()
-        g.parse(f"{self.ontology_ttl}_version0.ttl", format="turtle")
+        self.load()
+        for it in self.items:
+            self.resolve(it)
+        self.collect_edges()
 
+        g = Graph()
+        g.parse(self.ontology_ttl, format="turtle")
         g.bind("LLM4BI", LLM4BI)
-        g.bind("LLM4BI_Indyco", LLM4BI_EXAMPLE)
+        g.bind("LLM4BI_Indyco", self.ns)
         g.bind("xsd", XSD)
 
-        # read excel once
-        xl = pd.ExcelFile(self.excel_path)
+        # ---- facts (URIs minted first: a fact always gets its plain name)
+        for fact in self.facts:
+            node = self.fact_uri(fact)
+            g.add((node, RDF.type, LLM4BI.Fact))
+            if ADD_LABELS:
+                g.add((node, RDFS.label, Literal(pretty(fact))))
+            desc = self.descriptions.get(loose(fact))
+            if desc and self.metadata != "none":
+                g.add((node, LLM4BI.Description, Literal(desc)))
 
-        # collect conformed hierarchies and facts (normalized)
-        attribute_heads = utils.extract_heads(xl.parse("ATTRIBUTES"))
+        # ---- attributes: one node for each item that defines an attribute
+        reachable = self._connected_to_facts()
+        dropped = defaultdict(int)
+        owners = [it for it in self.items if it.owner is it]
+        for it in owners:
+            if id(it) not in reachable and not KEEP_DISCONNECTED:
+                dropped[pretty(it.schema)] += 1
+                continue
+            node = self.item_uri(it)
+            conformed = self.is_hierarchy(it.schema)
+            g.add((node, RDF.type,
+                   LLM4BI.ConformedAttribute if conformed else LLM4BI.Attribute))
+            if MARK_HIERARCHY_ROOTS and it in self.roots.get(loose(it.schema), []):
+                g.add((node, RDF.type, LLM4BI.ConformedHierarchyRoot))
+            if ADD_LABELS:
+                g.add((node, RDFS.label, Literal(pretty(it.name))))
+            self._describe(g, node, it.row, {
+                "Logical Name": LLM4BI.LogicalName,
+                "Description": LLM4BI.Description,
+                "Sample Values": LLM4BI.SampleValues,
+            })
+            for col, prop in NODE_FLAGS.items():
+                if is_truthy(it.row.get(col, "")):
+                    g.add((node, prop, Literal(True, datatype=XSD.boolean)))
+        for schema, n in dropped.items():
+            self.warn("not-connected-to-any-fact",
+                      f"'{schema}': {n} attributes skipped (no fact reaches them)", limit=50)
 
-        df = xl.parse("PROJECT")
+        # ---- arcs
+        for e in self.edges:
+            if id(e.dst) not in reachable and not KEEP_DISCONNECTED:
+                continue
+            src = self.fact_uri(e.src) if isinstance(e.src, str) else self.item_uri(e.src)
+            dst = self.item_uri(e.dst)
+            g.add((src, self._arc_property(g, e, src, dst), dst))
 
-        self.project_info = self.extract_name_description(df)
+        # ---- measures: one node per (fact, measure name)
+        for row in self.measures.to_dict("records"):
+            fact, name = row.get("FactSchema Name", ""), row.get("Item Name", "")
+            if not fact.strip() or not name.strip():
+                continue
+            if loose(fact) not in self.fact_keys:
+                self.warn("measure-of-unknown-fact", f"'{name}' in '{fact}'")
+                continue
+            node = self.measure_uri(fact, name)
+            g.add((node, RDF.type, LLM4BI.Measure))
+            g.add((self.fact_uri(fact), LLM4BI.RollUpArc, node))
+            if ADD_LABELS:
+                g.add((node, RDFS.label, Literal(pretty(name))))
+            for op in row.get("Aggregation notes", "").split(","):
+                if op.strip():
+                    g.add((node, LLM4BI.AggregationOperator, Literal(op.strip())))
+            self._describe(g, node, row, {
+                "Description": LLM4BI.Description,
+                "Sample Values": LLM4BI.SampleValues,
+            })
 
-        raw_conformed = (
-            attribute_heads["Conformed Hierarchy"].dropna().unique().tolist()
-        )
-        raw_conformed = [h for h in raw_conformed if h != ""]
-        self.conformed_hierarchies = {
-            self.remove_accents_str(h): "" for h in raw_conformed
-        }
-
-        raw_facts = attribute_heads["FactSchema Name"].dropna().unique().tolist()
-        raw_facts = [f for f in raw_facts if f not in self.conformed_hierarchies.keys()]
-        self.facts = [unicodedata.normalize("NFD", f) for f in raw_facts]
-
-        self.logger.info(f"File {FILENAME} has {len(self.facts)} FACTS:\n {self.facts}")
-        self.logger.info(
-            f"File {FILENAME} has  {len(self.conformed_hierarchies)} conformed hierarchies: \n {self.conformed_hierarchies}"
-        )
-
-        # prepare attribute dataframe (clean rows)
-        attribute_df = utils.extract_heads(xl.parse("ATTRIBUTES"))
-        attribute_df = attribute_df.apply(utils.clean_row, axis=1)
-
-        # build pieces
-        self.build_conformed_hierarchies(g, attribute_df)
-        self.build_fact_tables(g, attribute_df)
-        self.parse_measures(g, xl)
-
+        self._report(g)
         return g
 
-    def export_and_load(
-        self, graph: Graph, output_ttl: Optional[Path] = None, version: int = 0
-    ) -> None:
-        """Serialize graph to TTL file and load into GraphDB repository (clears first)."""
-        out = output_ttl or self.output_ttl
+    def _arc_property(self, g: Graph, e: Edge, src: URIRef, dst: URIRef) -> URIRef:
+        """Plain arcs use LLM4BI:RollUpArc. Labelled / optional / multiple arcs get ONE
+        property of their own, sub-property of the arc types that apply."""
+        if not (e.label or e.optional or e.multiple):
+            return LLM4BI.RollUpArc
+        frag = lambda u: str(u).split("#")[-1]
+        name = "_".join(p for p in (frag(src), clean_label(e.label), frag(dst)) if p)
+        prop = self.mint(("arc",) + e.key(), name)
+        g.add((prop, RDF.type, OWL.ObjectProperty))
+        if e.label:
+            g.add((prop, RDFS.label, Literal(e.label)))
+        if e.optional:
+            g.add((prop, RDFS.subPropertyOf, LLM4BI.OptionalArc))
+        if e.multiple:
+            g.add((prop, RDFS.subPropertyOf, LLM4BI.MultipleArc))
+        if not (e.optional or e.multiple):
+            g.add((prop, RDFS.subPropertyOf, LLM4BI.RollUpArc))
+        return prop
 
-        # Version 0
-        first_version = f"{out}_version{version}.ttl"
-        ttl = graph.serialize(format="turtle")
-        if isinstance(ttl, bytes):
-            ttl = ttl.decode("utf-8")
-
-        os.makedirs(os.path.dirname(first_version), exist_ok=True)
-        with open(first_version, "w", encoding="utf-8") as f:
-            f.write(ttl)
-
-        self.logger.info(f"Ontology version {version} exported to: {first_version}")
-
-        # clear and upload
-        # utils.delete_repository(self.repository, self.graphdb_endpoint)
-        # utils.create_repository(self.repository, self.graphdb_endpoint)
-        # self.logger.info(
-        #     f"Cleared GraphDB repository: {self.repository} at {self.graphdb_endpoint}"
-        # )
-
-        # utils.load_ontology(first_version, self.graphdb_endpoint, self.repository)
-
-        # # Version 1
-        # graph.remove((None, LLM4BI.Notes, None))
-        # graph.remove((None, LLM4BI.Description, None))
-        # # graph.remove((None, LLM4BI.SampleValues, None))
-
-        # second_version = f"{out}_version0.ttl"
-        # ttl = graph.serialize(format="turtle")
-        # if isinstance(ttl, bytes):
-        #     ttl = ttl.decode("utf-8")
-
-        # os.makedirs(os.path.dirname(second_version), exist_ok=True)
-        # with open(second_version, "w", encoding="utf-8") as f:
-        #     f.write(ttl)
+    # -------------------------
+    # sanity checks on the result
+    # -------------------------
+    def _report(self, g: Graph):
+        ns = str(self.ns)
+        classes = {LLM4BI.Fact, LLM4BI.Measure, LLM4BI.Attribute, LLM4BI.ConformedAttribute}
+        typed = {s: o for s, o in g.subject_objects(RDF.type) if o in classes}
+        props = set(g.subjects(RDF.type, OWL.ObjectProperty))
+        adj = defaultdict(set)
+        used = set()
+        for s, p, o in g:
+            if isinstance(o, URIRef) and str(s).startswith(ns) and str(o).startswith(ns) \
+                    and s not in props:
+                adj[s].add(o)
+                adj[o].add(s)
+                used.update((s, o))
+        untyped = used - set(typed)
+        facts = [s for s, o in typed.items() if o == LLM4BI.Fact]
+        seen, stack = set(facts), list(facts)
+        while stack:
+            for nxt in adj[stack.pop()]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        isolated = set(typed) - seen
+        count = lambda c: sum(1 for o in typed.values() if o == c)
+        logger.info(
+            f"Graph: {count(LLM4BI.Fact)} facts, {count(LLM4BI.Measure)} measures, "
+            f"{count(LLM4BI.Attribute)} attributes, {count(LLM4BI.ConformedAttribute)} "
+            f"conformed attributes, {len(props)} named arcs, {len(g)} triples")
+        logger.info(f"Checks: {len(untyped)} untyped nodes, {len(isolated)} nodes not "
+                    f"connected to a fact")
+        for n in sorted(untyped)[:20]:
+            logger.error(f"untyped node: {n}")
+        for n in sorted(isolated)[:20]:
+            logger.warning(f"not connected to a fact: {n}")
+        if self.warnings:
+            logger.info("Warnings: " + ", ".join(f"{k}={v}" for k, v in self.warnings.items()))
 
 
 # ---------------------------------------------------------------------
 # Script entrypoint
 # ---------------------------------------------------------------------
+def find_excel(name: str) -> Path:
+    hits = sorted((BASE / "resources" / "input").glob(f"*/{name}.xlsx"))
+    if not hits:
+        raise FileNotFoundError(f"{name}.xlsx not found under {BASE / 'resources' / 'input'}")
+    return hits[0]
+
+
+def make_agent(kind: str):
+    """LLM used only with --metadata llm (imports are lazy: the plain conversion needs
+    neither credentials nor the agents package)."""
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    import utils
+    prompt = (BASE / "resources" / "input" / "prompts" / "metadata_enhancer_prompt.txt")
+    instruction = prompt.read_text(encoding="utf-8")
+    if kind == "ollama":
+        from agents.OllamaAgent import OllamaAgent
+        return OllamaAgent(instruction=instruction)
+    from agents.GPTAgent import GPTAgent
+    credentials = utils.load_yml(BASE / "resources" / "credentials.yaml")
+    return GPTAgent(instruction=instruction, api_key=credentials["gpt"]["api-key"])
+
+
 def main():
-    builder = OntologyBuilder(
-        excel_path=EXCEL_FILE,
-        ontology_ttl=ONTO_FILE,
-        output_ttl=OUTPUT_TTL,
-        graphdb_endpoint=GRAPHDB_ENDPOINT,
-        repository=REPOSITORY,
-    )
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--name", default=FILENAME, help="export name (without .xlsx)")
+    ap.add_argument("--excel", type=Path, help="path of the export (default: searched "
+                                               "in resources/input/*/<name>.xlsx)")
+    ap.add_argument("--out", type=Path, help="output .ttl (default: output/ontologies/"
+                                             "LLM4BI_<name>_version<KG_VERSION>.ttl)")
+    ap.add_argument("--metadata", choices=["none", "excel", "llm"], default="excel",
+                    help="none: structure only; excel: descriptions and sample values "
+                         "of the export; llm: enhanced by the agent")
+    ap.add_argument("--agent", choices=["gpt", "ollama"], default="gpt")
+    args = ap.parse_args()
+
+    excel = args.excel or find_excel(args.name)
+    out = args.out or BASE / "output" / "ontologies" / f"LLM4BI_{args.name}_version{KG_VERSION}.ttl"
+    onto = BASE / "resources" / "ontologies" / f"LLM4BI_Ontology_version{ONTOLOGY_VERSION}.ttl"
+
+    builder = SchemaGraphBuilder(
+        excel, onto, args.name, metadata=args.metadata,
+        agent=make_agent(args.agent) if args.metadata == "llm" else None)
     graph = builder.build_graph()
-    builder.export_and_load(graph, version=VERSION)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(graph.serialize(format="turtle"), encoding="utf-8")
+    logger.info(f"Schema graph written to {out}")
 
 
 if __name__ == "__main__":
