@@ -1,5 +1,5 @@
 from functools import lru_cache
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from .entity_extractor import (
     MIN_SIMILARITY,
@@ -7,21 +7,38 @@ from .entity_extractor import (
     SAMPLE_TTL_VERSION,
     SAMPLES_TABLE,
     TTL_VERSION,
+    _TYPE_SEP_REGEX,
     _extract_suffix,
     _get_embedding,
     _vec_to_pg_literal,
     engine,
 )
 
+NER_TYPE_TO_NODE_TYPES: dict[str, tuple[str, ...]] = {
+    "fact": ("fact",),
+    "measure": ("measure",),
+    "attribute": ("attribute", "conformedattribute"),
+    "conformedattribute": ("attribute", "conformedattribute"),
+}
 
-@lru_cache(maxsize=4)
-def _build_search_sql(use_enriched: bool = False, search_mode: str = "both"):
-    """Compila e mette in cache la query SQL (unificata o schema-only)."""
+
+@lru_cache(maxsize=8)
+def _build_search_sql(
+    use_enriched: bool = False,
+    search_mode: str = "both",
+    filter_by_type: bool = False,
+):
+    """Compila e mette in cache la query SQL (unificata, samples o nodes con filtro opzionale per tipo)."""
     text_col = "text_enriched" if use_enriched else "text"
     emb_col  = "embedding_text_enriched" if use_enriched else "embedding"
 
     if search_mode == "nodes":
-        return text(f"""
+        type_clause = (
+            "AND LOWER(regexp_replace(COALESCE(type, ''), :type_regex, '')) IN :allowed_types"
+            if filter_by_type
+            else ""
+        )
+        stmt = text(f"""
             SELECT
                 uri,
                 type,
@@ -32,10 +49,14 @@ def _build_search_sql(use_enriched: bool = False, search_mode: str = "both"):
             FROM {NODES_TABLE}
             WHERE ttl_version = :ttl_version
               AND {emb_col} IS NOT NULL
+              {type_clause}
               AND (1 - ({emb_col} <=> CAST(:vec AS vector))) >= :min_similarity
             ORDER BY {emb_col} <=> CAST(:vec AS vector) ASC
             LIMIT :top_k
         """)
+        if filter_by_type:
+            stmt = stmt.bindparams(bindparam("allowed_types", expanding=True))
+        return stmt
 
     if search_mode == "samples":
         return text(f"""
@@ -66,7 +87,7 @@ def _build_search_sql(use_enriched: bool = False, search_mode: str = "both"):
             LIMIT :top_k
         """)
 
-    # search_mode == "both" (fallback per v1 / Unknown)
+    # search_mode == "both" (fallback per v1 / Unknown / retry)
     return text(f"""
         WITH combined AS (
             SELECT
@@ -119,6 +140,7 @@ def _build_search_sql(use_enriched: bool = False, search_mode: str = "both"):
         LIMIT :top_k
     """)
 
+
 def _resolve_search_mode(entity_type: str | None, include_samples: bool = True) -> str:
     """
     Decide su quale tabella cercare i candidati di un'entità:
@@ -135,6 +157,13 @@ def _resolve_search_mode(entity_type: str | None, include_samples: bool = True) 
         return "samples"
     return "nodes"
 
+
+def _resolve_allowed_node_types(entity_type: str | None) -> tuple[str, ...] | None:
+    """Mappa il tipo NER nei tipi ontologici ammessi in ds_ontologies_nodes."""
+    norm = str(entity_type or "").strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+    return NER_TYPE_TO_NODE_TYPES.get(norm)
+
+
 def search_ontology_nodes(
     entities: list[str],
     top_k: int = 5,
@@ -145,27 +174,35 @@ def search_ontology_nodes(
     include_samples: bool = True,
     entity_types: dict[str, str] | None = None,
     forced_search_mode: str | None = None,
+    filter_by_type: bool = True,
 ) -> dict[str, list[dict]]:
     if not entities:
         return {}
 
     types_map = {k.lower(): v for k, v in (entity_types or {}).items()}
-    sql_cache: dict[str, object] = {}
+    sql_cache: dict[tuple[str, bool], object] = {}
     results: dict[str, list[dict]] = {}
 
     with engine.connect() as conn:
         for ent in entities:
+            ent_type = types_map.get(ent.lower())
             if forced_search_mode in {"nodes", "samples", "both"}:
                 mode = forced_search_mode
             else:
-                mode = _resolve_search_mode(
-                    types_map.get(ent.lower()),
-                    include_samples=include_samples,
-                )
-            if mode not in sql_cache:
-                sql_cache[mode] = _build_search_sql(
+                mode = _resolve_search_mode(ent_type, include_samples=include_samples)
+
+            allowed_types = (
+                _resolve_allowed_node_types(ent_type)
+                if (mode == "nodes" and filter_by_type)
+                else None
+            )
+            apply_type_filter = bool(allowed_types)
+            cache_key = (mode, apply_type_filter)
+            if cache_key not in sql_cache:
+                sql_cache[cache_key] = _build_search_sql(
                     use_enriched=use_enriched,
                     search_mode=mode,
+                    filter_by_type=apply_type_filter,
                 )
 
             vec_lit = _vec_to_pg_literal(_get_embedding(ent))
@@ -177,8 +214,11 @@ def search_ontology_nodes(
             }
             if mode in {"samples", "both"}:
                 params["sample_ttl_version"] = sample_ttl_version
+            if apply_type_filter:
+                params["type_regex"] = _TYPE_SEP_REGEX
+                params["allowed_types"] = list(allowed_types)
 
-            rows = conn.execute(sql_cache[mode], params).fetchall()
+            rows = conn.execute(sql_cache[cache_key], params).fetchall()
             results[ent] = [
                 {
                     "uri": uri,

@@ -7,9 +7,9 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import yaml
 from main import utils
+from tools.entity_extractor import RESOURCES_PATH
 from tools.agent_tools import (
     MODEL,
-    RESOURCES_PATH,
     RETRIEVAL_MODES,
     TTL_VERSION,
     _resolve_ablation_config,
@@ -20,6 +20,14 @@ from tools.agent_tools import (
 
 AGENT_PROMPT_PATH = RESOURCES_PATH / "input" / "prompts" / "agent_system.txt"
 NER_VERSION_ORDER = ("v1", "v2", "v3")
+
+# (retrieval_mode, enable_consistency, enable_retry)
+PIPELINE_COMPARE_CONFIGS = (
+    ("k5_q_1hop",  False, False),  # 1. no retry, no isConsistency
+    ("k5_q_1hop",  True,  False),  # 2. no retry, con isConsistency
+    ("k5_q_1hop",  True,  True),   # 3. retry + isConsistency (k=5)
+    ("k10_q_1hop", True,  True),   # 4. retry + isConsistency (k=10)
+)
 
 CONSISTENCY_NODE_KEYS = {
     "isConsistent",
@@ -34,6 +42,8 @@ INTERNAL_TOP_LEVEL_KEYS = {
     "retrieval_mode",
     "ttl_version",
     "use_enriched",
+    "enable_consistency",
+    "enable_retry",
     "top_k",
     "include_1hop",
     "entity_types",
@@ -63,7 +73,7 @@ AGENT_TOOLS = [tool_get_nodes_for_question]
 # =============================================================================
 # UTILITY DI CARICAMENTO, PARSING, NOMI FILE E PULIZIA PAYLOAD
 # =============================================================================
-def load_prompt(path: Path) -> str:   
+def load_prompt(path: Path) -> str:
     if not path.is_file():
         raise FileNotFoundError(f"Prompt non trovato: {path.resolve()}")
     return path.read_text(encoding="utf-8").strip()
@@ -84,13 +94,16 @@ def build_output_path(
     retrieval_mode: str,
     ttl_version: int,
     use_enriched: bool,
+    enable_consistency: bool = True,
+    enable_retry: bool = True,
     output_dir: Path | None = None,
 ) -> Path:
     base_dir = output_dir or Path(os.getenv("OUTPUT_DIR", str(RESOURCES_PATH / "output")))
     enriched_tag = "enriched" if use_enriched else "not_enriched"
+    flags = ("" if enable_retry else "_noretry") + ("" if enable_consistency else "_nocons")
     filename = (
         f"agent_extracted_nodes_{ner_version}_{retrieval_mode}"
-        f"_ttl{ttl_version}_{enriched_tag}.json"
+        f"_ttl{ttl_version}_{enriched_tag}{flags}.json"
     )
     return base_dir / filename
 
@@ -120,6 +133,8 @@ def _merge_extracted_node(extracted_nodes: dict[str, dict], node: dict) -> None:
     existing = extracted_nodes[uri]
     existing["similarity"] = max(float(existing.get("similarity", 0.0)), float(node.get("similarity", 0.0)))
     existing["from_sample_match"] = bool(existing.get("from_sample_match") or node.get("from_sample_match"))
+    if not existing.get("matched_sample") and node.get("matched_sample"):
+        existing["matched_sample"] = node.get("matched_sample")
     for ent in node.get("matched_entities") or []:
         if ent not in existing["matched_entities"]:
             existing["matched_entities"].append(ent)
@@ -143,6 +158,8 @@ def run_agent(
     retrieval_mode: str | None = None,
     use_enriched: bool | None = None,
     ttl_version: int | None = None,
+    enable_consistency: bool | None = None,
+    enable_retry: bool | None = None,
 ) -> dict:
     prompt = system_prompt or load_prompt(AGENT_PROMPT_PATH)
     messages = [
@@ -198,6 +215,8 @@ def run_agent(
                     retrieval_mode=retrieval_mode,
                     use_enriched=use_enriched,
                     ttl_version=ttl_version,
+                    enable_consistency=enable_consistency,
+                    enable_retry=enable_retry,
                 )
             else:
                 tool_result = {"error": f"Tool sconosciuto: {fn_name}"}
@@ -245,6 +264,8 @@ def run_agent_on_dataset(
     retrieval_mode: str = "k5_q_1hop",
     use_enriched: bool = False,
     ttl_version: int = TTL_VERSION,
+    enable_consistency: bool = True,
+    enable_retry: bool = True,
 ) -> list[dict]:
     with open(yaml_path, "r", encoding="utf-8") as f:
         dataset = yaml.safe_load(f)
@@ -263,8 +284,8 @@ def run_agent_on_dataset(
 
     print(
         f"\n{'=' * 75}\n"
-        f"RUN CONFIG: NER_VERSION={ner_version} | RETRIEVAL_MODE={retrieval_mode} | "
-        f"TTL_VERSION={ttl_version} | USE_ENRICHED={use_enriched}\n"
+        f"RUN CONFIG: NER={ner_version} | MODE={retrieval_mode} | TTL={ttl_version} | "
+        f"ENRICHED={use_enriched} | CONS={enable_consistency} | RETRY={enable_retry}\n"
         f"OUTPUT    : {out_path}\n"
         f"{'=' * 75}"
     )
@@ -281,6 +302,8 @@ def run_agent_on_dataset(
                 retrieval_mode=retrieval_mode,
                 use_enriched=use_enriched,
                 ttl_version=ttl_version,
+                enable_consistency=enable_consistency,
+                enable_retry=enable_retry,
             )
         except Exception as exc:
             print(f"  [ERROR] {exc}")
@@ -302,6 +325,8 @@ def run_agent_on_dataset(
             "retrieval_mode": retrieval_mode,
             "ttl_version": ttl_version,
             "use_enriched": use_enriched,
+            "enable_consistency": enable_consistency,
+            "enable_retry": enable_retry,
             "extracted_entities": out.get("extracted_entities", []),
             "entity_types": out.get("entity_types", {}),
             "reference_facts": out.get("reference_facts", []),
@@ -317,6 +342,7 @@ def run_agent_on_dataset(
                     "matched_entity": n.get("matched_entities", []),
                     "graph_connections": n.get("graph_connections", []),
                     "from_sample_match": bool(n.get("from_sample_match", False)),
+                    "matched_sample": n.get("matched_sample"),
                     "selected_rank": n.get("selected_rank"),
                     "isConsistent": n.get("isConsistent"),
                     "consistency_answer": n.get("consistency_answer"),
@@ -337,26 +363,37 @@ if __name__ == "__main__":
     QUESTION_FILE = Path(
         os.getenv("QUESTION_FILE", str(RESOURCES_PATH / "questions" / "questions.yaml"))
     )
-    TTL_VER      = int(os.getenv("TTL_VERSION", "0"))
-    USE_ENRICHED = utils.is_truthy(os.getenv("USE_ENRICHED", "false"))
-    RUN_ALL      = utils.is_truthy(os.getenv("RUN_ALL_ABLATIONS", "false"))
+    TTL_VER            = int(os.getenv("TTL_VERSION", "0"))
+    USE_ENRICHED       = utils.is_truthy(os.getenv("USE_ENRICHED", "false"))
+    ENABLE_CONSISTENCY = utils.is_truthy(os.getenv("ENABLE_CONSISTENCY", "true"))
+    ENABLE_RETRY       = utils.is_truthy(os.getenv("ENABLE_RETRY", "true"))
+    RUN_ALL            = utils.is_truthy(os.getenv("RUN_ALL_ABLATIONS", "false"))
+    RUN_PIPELINE_MODES = utils.is_truthy(os.getenv("RUN_PIPELINE_MODES", "false"))
 
-    if RUN_ALL:
+    if RUN_PIPELINE_MODES:
+        ner_ver = os.getenv("NER_VERSION", "v2").strip().lower()
         combinations = [
-            (ver, mode)
+            (ner_ver, mode, en_cons, en_retry)
+            for mode, en_cons, en_retry in PIPELINE_COMPARE_CONFIGS
+        ]
+    elif RUN_ALL:
+        combinations = [
+            (ver, mode, ENABLE_CONSISTENCY, ENABLE_RETRY)
             for ver in NER_VERSION_ORDER
             for mode in RETRIEVAL_MODES
         ]
     else:
         ner_ver, ret_mode, _, _ = _resolve_ablation_config()
-        combinations = [(ner_ver, ret_mode)]
+        combinations = [(ner_ver, ret_mode, ENABLE_CONSISTENCY, ENABLE_RETRY)]
 
-    for ner_ver, ret_mode in combinations:
+    for ner_ver, ret_mode, en_cons, en_retry in combinations:
         output_file = build_output_path(
             ner_version=ner_ver,
             retrieval_mode=ret_mode,
             ttl_version=TTL_VER,
             use_enriched=USE_ENRICHED,
+            enable_consistency=en_cons,
+            enable_retry=en_retry,
         )
         all_results = run_agent_on_dataset(
             yaml_path=QUESTION_FILE,
@@ -365,5 +402,10 @@ if __name__ == "__main__":
             retrieval_mode=ret_mode,
             use_enriched=USE_ENRICHED,
             ttl_version=TTL_VER,
+            enable_consistency=en_cons,
+            enable_retry=en_retry,
         )
-        print(f"\nCompletato [{ner_ver} / {ret_mode}]: {len(all_results)} domande -> {output_file}")
+        print(
+            f"\nCompletato [{ner_ver} / {ret_mode} | cons={en_cons} | retry={en_retry}]: "
+            f"{len(all_results)} domande -> {output_file}"
+        )

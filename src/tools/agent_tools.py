@@ -11,20 +11,20 @@ from .entity_extractor import (
     CREDENTIALS,
     MIN_SIMILARITY,
     MODEL,
-    RESOURCES_PATH,
     TTL_VERSION,
     client,
     extract_question_context,
 )
 from .vector_search import search_ontology_nodes
 
-GRAPHDB_ENDPOINT       = os.getenv("GRAPHDB_ENDPOINT") or CREDENTIALS["graphdb"]["endpoint"]
-DEFAULT_MIN_SIMILARITY = MIN_SIMILARITY
+GRAPHDB_ENDPOINT = os.getenv("GRAPHDB_ENDPOINT") or CREDENTIALS["graphdb"]["endpoint"]
 
 RETRIEVAL_MODES = {
-    "k1_q":      {"top_k": 1, "include_1hop": False},
-    "k5_q":      {"top_k": 5, "include_1hop": False},
-    "k5_q_1hop": {"top_k": 5, "include_1hop": True},
+    "k1_q":       {"top_k": 1,  "include_1hop": False},
+    "k5_q":       {"top_k": 5,  "include_1hop": False},
+    "k5_q_1hop":  {"top_k": 5,  "include_1hop": True},
+    "k10_q":      {"top_k": 10, "include_1hop": False},
+    "k10_q_1hop": {"top_k": 10, "include_1hop": True},
 }
 VALID_NER_VERSIONS = {"v1", "v2", "v3"}
 
@@ -85,11 +85,28 @@ def _build_rerank_schema(num_candidates: int) -> dict:
     }
 
 
+def _call_llm_json(system_prompt: str, user_content: str, schema: dict) -> dict:
+    response = client.chat(
+        model=MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        format=schema,
+        options={"temperature": 0},
+    )
+    return json.loads(response["message"]["content"])
+
+
 # =============================================================================
 # UTILITY GRAFO RDF (GRAPHDB)
 # =============================================================================
 def _short_name(uri: str) -> str:
     return str(uri or "").rstrip("/").split("#")[-1].split("/")[-1]
+
+
+def _has_sample_match(cand: dict) -> bool:
+    return bool(cand.get("from_sample_match") and cand.get("matched_sample"))
 
 
 def get_node_neighbors_from_graphdb(
@@ -115,11 +132,7 @@ def get_node_neighbors_from_graphdb(
     ORDER BY ?neighbor
     """
     try:
-        resp = _GRAPHDB_SESSION.post(
-            endpoint,
-            data={"query": query},
-            timeout=15,
-        )
+        resp = _GRAPHDB_SESSION.post(endpoint, data={"query": query}, timeout=15)
         resp.raise_for_status()
         bindings = resp.json().get("results", {}).get("bindings", [])
     except Exception as exc:
@@ -176,14 +189,13 @@ def _format_candidate_info(
     include_1hop: bool,
     idx: int | None = None,
 ) -> str:
-    head = f"[{idx}] - " if idx is not None else "- "
-    pad = "    - " if idx is not None else "- "
+    head, pad = (f"[{idx}] - ", "    - ") if idx is not None else ("- ", "- ")
     lines = [
         f"{head}Node name: {_short_name(cand.get('uri', ''))}",
         f"{pad}Node text: {cand.get('text', '')}",
         f"{pad}RDF Type: {cand.get('type') or 'Unknown'}",
     ]
-    if cand.get("from_sample_match") and cand.get("matched_sample"):
+    if _has_sample_match(cand):
         lines.append(
             f"{pad}Sample DB match: value \"{cand['matched_sample']}\" belongs to this attribute"
         )
@@ -286,32 +298,26 @@ def _merge_node_selection(
     contamini un nodo già confermato (`isConsistent=True`).
     """
     uri = chosen["uri"]
-    if uri not in unique_nodes:
+    existing = unique_nodes.get(uri)
+    if existing is None or (not existing["isConsistent"] and is_consistent):
         unique_nodes[uri] = _build_node_record(chosen, term, is_consistent, sel_idx, reason)
         return
-
-    existing = unique_nodes[uri]
-
     if existing["isConsistent"] and not is_consistent:
-        return
-
-    if not existing["isConsistent"] and is_consistent:
-        unique_nodes[uri] = _build_node_record(chosen, term, is_consistent, sel_idx, reason)
         return
 
     if term not in existing["matched_entities"]:
         existing["matched_entities"].append(term)
 
     new_sim = float(chosen.get("similarity") or 0.0)
+    sample = chosen.get("matched_sample")
     if new_sim > existing["similarity"]:
         existing["similarity"] = new_sim
-        if chosen.get("matched_sample"):
-            existing["matched_sample"] = chosen["matched_sample"]
-    elif not existing.get("matched_sample") and chosen.get("matched_sample"):
-        existing["matched_sample"] = chosen["matched_sample"]
+        if sample:
+            existing["matched_sample"] = sample
+    elif sample and not existing.get("matched_sample"):
+        existing["matched_sample"] = sample
 
     existing["from_sample_match"] |= bool(chosen.get("from_sample_match", False))
-
     for conn_node in chosen.get("graph_connections") or ():
         if conn_node not in existing["graph_connections"]:
             existing["graph_connections"].append(conn_node)
@@ -334,7 +340,7 @@ def tool_rerank_node_candidates(
     if len(candidates) == 1:
         return {"selected_index": 1, "reason": "Unico candidato disponibile."}
 
-    has_samples = any(c.get("from_sample_match") and c.get("matched_sample") for c in candidates)
+    has_samples = any(_has_sample_match(c) for c in candidates)
     rules = [
         f"- Return the 1-based index (`1` to `{len(candidates)}`) of the single closest candidate in `selected_index`."
     ] + _build_context_rules(include_1hop, has_samples, entity_type, fact_context, is_judge=False)
@@ -345,7 +351,6 @@ def tool_rerank_node_candidates(
         "select the SINGLE candidate node that best matches the entity in the context of the full question.\n\n"
         "Rules:\n" + "\n".join(rules)
     )
-
     candidate_blocks = [
         _format_candidate_info(cand, include_1hop=include_1hop, idx=idx)
         for idx, cand in enumerate(candidates, start=1)
@@ -358,16 +363,7 @@ def tool_rerank_node_candidates(
     )
 
     try:
-        response = client.chat(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            format=_build_rerank_schema(len(candidates)),
-            options={"temperature": 0},
-        )
-        parsed = json.loads(response["message"]["content"])
+        parsed = _call_llm_json(system_prompt, user_content, _build_rerank_schema(len(candidates)))
         selected_idx = int(parsed.get("selected_index", 1))
         reason = str(parsed.get("reason", "")).strip()
         if not (1 <= selected_idx <= len(candidates)):
@@ -388,11 +384,12 @@ def tool_evaluate_node_consistency(
     fact_context: dict | None = None,
 ) -> dict:
     """Giudice LLM dedicato: valuta in isolamento la consistenza del singolo nodo scelto."""
-    has_sample = bool(candidate.get("from_sample_match") and candidate.get("matched_sample"))
     rules = [
         "- Set `isConsistent` to `true` ONLY if the assigned RDF node semantically matches the extracted entity in the context of the full question.",
         "- Set `isConsistent` to `false` if the node is off-topic, does not match the entity/question, has the wrong granularity, or belongs to a conflicting cube/fact.",
-    ] + _build_context_rules(include_1hop, has_sample, entity_type, fact_context, is_judge=True)
+    ] + _build_context_rules(
+        include_1hop, _has_sample_match(candidate), entity_type, fact_context, is_judge=True
+    )
 
     system_prompt = (
         "You are a strict Data Warehouse and Business Intelligence evaluator.\n"
@@ -400,7 +397,6 @@ def tool_evaluate_node_consistency(
         "decide whether the assigned node is genuinely consistent with the entity and the full question.\n\n"
         "Rules:\n" + "\n".join(rules)
     )
-
     user_content = (
         _format_entity_context(question, entity, entity_type, fact_context)
         + "\n\nAssigned RDF node:\n"
@@ -408,16 +404,7 @@ def tool_evaluate_node_consistency(
     )
 
     try:
-        response = client.chat(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            format=CONSISTENCY_SCHEMA,
-            options={"temperature": 0},
-        )
-        parsed = json.loads(response["message"]["content"])
+        parsed = _call_llm_json(system_prompt, user_content, CONSISTENCY_SCHEMA)
         is_consistent = bool(parsed.get("isConsistent", False))
         reason = str(parsed.get("reason", "")).strip()
     except Exception as exc:
@@ -434,8 +421,9 @@ def _select_and_verify(
     include_1hop: bool,
     entity_type: str | None,
     fact_context: dict | None,
+    enable_consistency: bool = True,
 ) -> tuple[dict, int, bool, str]:
-    """Arricchisce con 1-hop, esegue reranking (1..N) e verifica isolata tramite giudice LLM."""
+    """Arricchisce con 1-hop, esegue reranking (1..N) e (se attivo) verifica isolata tramite giudice LLM."""
     if include_1hop:
         for cand in candidates:
             cand["graph_connections"] = get_node_neighbors_from_graphdb(cand["uri"])
@@ -450,6 +438,9 @@ def _select_and_verify(
     )
     sel_idx = rerank["selected_index"]
     chosen = candidates[sel_idx - 1]
+
+    if not enable_consistency:
+        return chosen, sel_idx, True, f"[NO_JUDGE] {rerank['reason']}"
 
     verdict = tool_evaluate_node_consistency(
         question=question,
@@ -486,12 +477,56 @@ def _format_candidates_for_log(candidates: list[dict]) -> list[dict]:
     ]
 
 
+def _run_attempt(
+    question: str,
+    term: str,
+    candidates: list[dict],
+    include_1hop: bool,
+    entity_type: str | None,
+    fact_context: dict | None,
+    log_label: str,
+    fallback_mode: str | None = None,
+    enable_consistency: bool = True,
+) -> tuple[dict | None, int, bool | None, str, dict]:
+    """Esegue un tentativo (primario o retry) e restituisce risultato + log strutturato."""
+    attempt_log: dict = {
+        "selected_index": 0,
+        "isConsistent": None,
+        "candidates": _format_candidates_for_log(candidates),
+    }
+    if fallback_mode is not None:
+        attempt_log = {"fallback_mode": fallback_mode, **attempt_log}
+
+    if not candidates:
+        return None, 0, None, "", attempt_log
+
+    chosen, sel_idx, is_consistent, reason = _select_and_verify(
+        question=question,
+        term=term,
+        candidates=candidates,
+        include_1hop=include_1hop,
+        entity_type=entity_type,
+        fact_context=fact_context,
+        enable_consistency=enable_consistency,
+    )
+    attempt_log["selected_index"] = sel_idx
+    attempt_log["isConsistent"] = is_consistent
+
+    if fallback_mode is not None:
+        reason = f"[RETRY:{fallback_mode}] {reason}"
+
+    print(f"  {log_label} -> idx={sel_idx}, isConsistent={is_consistent}")
+    return chosen, sel_idx, is_consistent, reason, attempt_log
+
+
 def tool_get_nodes_for_question(
     question: str,
     ner_version: str | None = None,
     retrieval_mode: str | None = None,
     use_enriched: bool | None = None,
     ttl_version: int | None = None,
+    enable_consistency: bool | None = None,
+    enable_retry: bool | None = None,
 ) -> dict:
     """Tool principale invocato dall'agente BI per mappare una domanda sui nodi ontologici."""
     ner_ver, ret_mode, top_k, include_1hop = _resolve_ablation_config(
@@ -500,6 +535,10 @@ def tool_get_nodes_for_question(
     )
     if use_enriched is None:
         use_enriched = utils.is_truthy(os.getenv("USE_ENRICHED", "false"))
+    if enable_consistency is None:
+        enable_consistency = utils.is_truthy(os.getenv("ENABLE_CONSISTENCY", "true"))
+    if enable_retry is None:
+        enable_retry = utils.is_truthy(os.getenv("ENABLE_RETRY", "true"))
     resolved_ttl = TTL_VERSION if ttl_version is None else int(ttl_version)
 
     # FASE 1: NER (+ tipi LLM in v2/v3, + conferma Fact su DB in v3)
@@ -508,7 +547,7 @@ def tool_get_nodes_for_question(
         version=ner_ver,
         use_enriched=use_enriched,
         ttl_version=resolved_ttl,
-        min_similarity=DEFAULT_MIN_SIMILARITY,
+        min_similarity=MIN_SIMILARITY,
     )
     raw_entities         = ctx["entities"]
     entity_types         = ctx.get("entity_types", {})
@@ -524,100 +563,66 @@ def tool_get_nodes_for_question(
         raw_results = search_ontology_nodes(
             raw_entities,
             top_k=top_k,
-            min_similarity=DEFAULT_MIN_SIMILARITY,
+            min_similarity=MIN_SIMILARITY,
             use_enriched=use_enriched,
             ttl_version=resolved_ttl,
             entity_types=entity_types,
         )
 
-        # FASI 3-6: 1-hop GraphDB + Reranker (1..N) + Giudice LLM (+ Retry se not is_consistent)
+        # FASI 3-6: 1-hop GraphDB + Reranker (1..N) + Giudice LLM (opz.) + Retry (opz.)
+        judge_tag = "RERANK+JUDGE" if enable_consistency else "RERANK_ONLY"
         for term in raw_entities:
             term_key = term.lower()
             ent_type = entity_types.get(term_key) if ner_ver in {"v2", "v3"} else None
             ent_fact_ctx = entity_fact_contexts.get(term_key) if ner_ver == "v3" else None
 
-            candidates = raw_results.get(term, [])
-            is_consistent: bool | None = None
-            sel_idx = 0
-            reason = ""
-            chosen = None
-            entity_candidates[term] = {
-                "entity_type": ent_type,
-                "attempt_1": {
-                    "selected_index": 0,
-                    "isConsistent": None,
-                    "candidates": _format_candidates_for_log(candidates),
-                },
-                "attempt_2": None,
-            }
-
             # --- TENTATIVO 1 (tabella primaria) ---
-            if candidates:
-                chosen, sel_idx, is_consistent, reason = _select_and_verify(
-                    question=question,
-                    term=term,
-                    candidates=candidates,
-                    include_1hop=include_1hop,
-                    entity_type=ent_type,
-                    fact_context=ent_fact_ctx,
-                )
-                entity_candidates[term]["attempt_1"]["selected_index"] = sel_idx
-                entity_candidates[term]["attempt_1"]["isConsistent"] = is_consistent
-                print(
-                    f"  [RERANK+JUDGE {ner_ver}/{ret_mode}] '{term}' (type={ent_type}) "
-                    f"-> idx={sel_idx}, isConsistent={is_consistent}"
-                )
+            chosen, sel_idx, is_consistent, reason, attempt_1 = _run_attempt(
+                question=question,
+                term=term,
+                candidates=raw_results.get(term, []),
+                include_1hop=include_1hop,
+                entity_type=ent_type,
+                fact_context=ent_fact_ctx,
+                log_label=f"[{judge_tag} {ner_ver}/{ret_mode}] '{term}' (type={ent_type})",
+                enable_consistency=enable_consistency,
+            )
+            attempt_2 = None
 
-            # --- TENTATIVO 2 (retry su tabella alternativa se 0 candidati o bocciatura Giudice) ---
-            if not is_consistent and ner_ver in {"v2", "v3"}:
+            # --- TENTATIVO 2 (retry su tabella alternativa se attivo e fallisce tentativo 1) ---
+            # aggiungere enable_consistency and enable_retry per non effettuare il retry quando eseguo la modalità senza isConsistent
+            if enable_retry and not is_consistent and ner_ver in {"v2", "v3"}:
                 fallback_mode = _get_fallback_search_mode(ent_type)
                 if fallback_mode:
                     retry_candidates = search_ontology_nodes(
                         [term],
                         top_k=top_k,
-                        min_similarity=DEFAULT_MIN_SIMILARITY,
+                        min_similarity=MIN_SIMILARITY,
                         use_enriched=use_enriched,
                         ttl_version=resolved_ttl,
                         forced_search_mode=fallback_mode,
                     ).get(term, [])
-                    entity_candidates[term]["attempt_2"] = {
-                        "fallback_mode": fallback_mode,
-                        "selected_index": 0,
-                        "isConsistent": None,
-                        "candidates": _format_candidates_for_log(retry_candidates),
-                    }
-                    if retry_candidates:
-                        (
-                            retry_chosen,
-                            retry_sel_idx,
-                            retry_consistent,
-                            retry_raw_reason,
-                        ) = _select_and_verify(
-                            question=question,
-                            term=term,
-                            candidates=retry_candidates,
-                            include_1hop=include_1hop,
-                            entity_type=None,  # tipo rimosso: stiamo invertendo il routing
-                            fact_context=ent_fact_ctx,
-                        )
-                        entity_candidates[term]["attempt_2"]["selected_index"] = retry_sel_idx
-                        entity_candidates[term]["attempt_2"]["isConsistent"] = retry_consistent
-                        retry_reason = f"[RETRY:{fallback_mode}] {retry_raw_reason}"
-                        print(
-                            f"  [RETRY+JUDGE {ner_ver}/{ret_mode} -> {fallback_mode}] "
-                            f"'{term}' -> idx={retry_sel_idx}, isConsistent={retry_consistent}"
+                    retry_chosen, retry_sel_idx, retry_consistent, retry_reason, attempt_2 = _run_attempt(
+                        question=question,
+                        term=term,
+                        candidates=retry_candidates,
+                        include_1hop=include_1hop,
+                        entity_type=None,  # tipo rimosso: stiamo invertendo il routing
+                        fact_context=ent_fact_ctx,
+                        log_label=f"[RETRY+{judge_tag} {ner_ver}/{ret_mode} -> {fallback_mode}] '{term}'",
+                        fallback_mode=fallback_mode,
+                        enable_consistency=enable_consistency,
+                    )
+                    if retry_chosen is not None and (retry_consistent or chosen is None):
+                        chosen, sel_idx, is_consistent, reason = (
+                            retry_chosen, retry_sel_idx, retry_consistent, retry_reason
                         )
 
-                        if retry_consistent:
-                            is_consistent = True
-                            sel_idx = retry_sel_idx
-                            reason = retry_reason
-                            chosen = retry_chosen
-                        elif chosen is None:
-                            is_consistent = retry_consistent
-                            sel_idx = retry_sel_idx
-                            reason = retry_reason
-                            chosen = retry_chosen
+            entity_candidates[term] = {
+                "entity_type": ent_type,
+                "attempt_1": attempt_1,
+                "attempt_2": attempt_2,
+            }
 
             if chosen is not None:
                 _merge_node_selection(
@@ -639,6 +644,8 @@ def tool_get_nodes_for_question(
         "retrieval_mode": ret_mode,
         "ttl_version": resolved_ttl,
         "use_enriched": use_enriched,
+        "enable_consistency": enable_consistency,
+        "enable_retry": enable_retry,
         "top_k": top_k,
         "include_1hop": include_1hop,
         "extracted_entities": raw_entities,
