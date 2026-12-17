@@ -9,7 +9,6 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from main import utils
 from .entity_extractor import (
     CREDENTIALS,
-    MIN_SIMILARITY,
     MODEL,
     TTL_VERSION,
     client,
@@ -547,7 +546,6 @@ def tool_get_nodes_for_question(
         version=ner_ver,
         use_enriched=use_enriched,
         ttl_version=resolved_ttl,
-        min_similarity=MIN_SIMILARITY,
     )
     raw_entities         = ctx["entities"]
     entity_types         = ctx.get("entity_types", {})
@@ -563,7 +561,6 @@ def tool_get_nodes_for_question(
         raw_results = search_ontology_nodes(
             raw_entities,
             top_k=top_k,
-            min_similarity=MIN_SIMILARITY,
             use_enriched=use_enriched,
             ttl_version=resolved_ttl,
             entity_types=entity_types,
@@ -590,14 +587,12 @@ def tool_get_nodes_for_question(
             attempt_2 = None
 
             # --- TENTATIVO 2 (retry su tabella alternativa se attivo e fallisce tentativo 1) ---
-            # aggiungere enable_consistency and enable_retry per non effettuare il retry quando eseguo la modalità senza isConsistent
-            if enable_retry and not is_consistent and ner_ver in {"v2", "v3"}:
+            if enable_consistency and enable_retry and is_consistent is False and ner_ver in {"v2", "v3"}:
                 fallback_mode = _get_fallback_search_mode(ent_type)
                 if fallback_mode:
                     retry_candidates = search_ontology_nodes(
                         [term],
                         top_k=top_k,
-                        min_similarity=MIN_SIMILARITY,
                         use_enriched=use_enriched,
                         ttl_version=resolved_ttl,
                         forced_search_mode=fallback_mode,

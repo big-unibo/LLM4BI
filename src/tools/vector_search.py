@@ -2,7 +2,6 @@ from functools import lru_cache
 from sqlalchemy import bindparam, text
 
 from .entity_extractor import (
-    MIN_SIMILARITY,
     NODES_TABLE,
     SAMPLE_TTL_VERSION,
     SAMPLES_TABLE,
@@ -50,7 +49,6 @@ def _build_search_sql(
             WHERE ttl_version = :ttl_version
               AND {emb_col} IS NOT NULL
               {type_clause}
-              AND (1 - ({emb_col} <=> CAST(:vec AS vector))) >= :min_similarity
             ORDER BY {emb_col} <=> CAST(:vec AS vector) ASC
             LIMIT :top_k
         """)
@@ -78,7 +76,6 @@ def _build_search_sql(
                  AND n.ttl_version = :ttl_version
                 WHERE s.ttl_version = :sample_ttl_version
                   AND s.embedding IS NOT NULL
-                  AND (1 - (s.embedding <=> CAST(:vec AS vector))) >= :min_similarity
             )
             SELECT uri, type, node_text, similarity, from_sample_match, matched_sample
             FROM sample_hits
@@ -100,7 +97,6 @@ def _build_search_sql(
             FROM {NODES_TABLE}
             WHERE ttl_version = :ttl_version
               AND {emb_col} IS NOT NULL
-              AND (1 - ({emb_col} <=> CAST(:vec AS vector))) >= :min_similarity
 
             UNION ALL
 
@@ -117,7 +113,6 @@ def _build_search_sql(
              AND n.ttl_version = :ttl_version
             WHERE s.ttl_version = :sample_ttl_version
               AND s.embedding IS NOT NULL
-              AND (1 - (s.embedding <=> CAST(:vec AS vector))) >= :min_similarity
         ),
         dedup AS (
             SELECT
@@ -167,7 +162,6 @@ def _resolve_allowed_node_types(entity_type: str | None) -> tuple[str, ...] | No
 def search_ontology_nodes(
     entities: list[str],
     top_k: int = 5,
-    min_similarity: float = MIN_SIMILARITY,
     use_enriched: bool = False,
     ttl_version: int = TTL_VERSION,
     sample_ttl_version: int = SAMPLE_TTL_VERSION,
@@ -209,7 +203,6 @@ def search_ontology_nodes(
             params = {
                 "vec": vec_lit,
                 "ttl_version": ttl_version,
-                "min_similarity": min_similarity,
                 "top_k": top_k,
             }
             if mode in {"samples", "both"}:

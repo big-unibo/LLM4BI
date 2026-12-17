@@ -5,7 +5,6 @@ from pathlib import Path
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import yaml
 from main import utils
 from tools.entity_extractor import RESOURCES_PATH
 from tools.agent_tools import (
@@ -122,11 +121,12 @@ def _strip_consistency_for_llm(tool_result):
 
 
 def _merge_extracted_node(extracted_nodes: dict[str, dict], node: dict) -> None:
-    """Deduplica per URI tra chiamate multiple preservando `isConsistent=True` e le entità."""
+    """Deduplica per URI tra chiamate multiple preservando `isConsistent=True`, entità e 1-hop."""
     uri = node["uri"]
     if uri not in extracted_nodes:
         merged = dict(node)
         merged["matched_entities"] = list(node.get("matched_entities") or [])
+        merged["graph_connections"] = list(node.get("graph_connections") or [])
         extracted_nodes[uri] = merged
         return
 
@@ -138,6 +138,9 @@ def _merge_extracted_node(extracted_nodes: dict[str, dict], node: dict) -> None:
     for ent in node.get("matched_entities") or []:
         if ent not in existing["matched_entities"]:
             existing["matched_entities"].append(ent)
+    for conn_node in node.get("graph_connections") or []:
+        if conn_node not in existing["graph_connections"]:
+            existing["graph_connections"].append(conn_node)
     if node.get("isConsistent") and not existing.get("isConsistent"):
         existing.update({
             "isConsistent": True,
@@ -267,8 +270,7 @@ def run_agent_on_dataset(
     enable_consistency: bool = True,
     enable_retry: bool = True,
 ) -> list[dict]:
-    with open(yaml_path, "r", encoding="utf-8") as f:
-        dataset = yaml.safe_load(f)
+    dataset = utils.load_yml(Path(yaml_path))
 
     included = utils.parse_list("INCLUDED_QUESTIONS")
     excluded = utils.parse_list("EXCLUDED_QUESTIONS")
@@ -317,7 +319,7 @@ def run_agent_on_dataset(
             f"{node_suffixes}"
         )
 
-        results.append({
+        record = {
             "category": category,
             "question_id": q_id,
             "question": question,
@@ -350,7 +352,10 @@ def run_agent_on_dataset(
                 }
                 for n in raw_nodes
             ],
-        })
+        }
+        if out.get("error"):
+            record["error"] = out["error"]
+        results.append(record)
 
         if out_path:
             with open(out_path, "w", encoding="utf-8") as out_f:
@@ -363,7 +368,6 @@ if __name__ == "__main__":
     QUESTION_FILE = Path(
         os.getenv("QUESTION_FILE", str(RESOURCES_PATH / "questions" / "questions.yaml"))
     )
-    TTL_VER            = int(os.getenv("TTL_VERSION", "0"))
     USE_ENRICHED       = utils.is_truthy(os.getenv("USE_ENRICHED", "false"))
     ENABLE_CONSISTENCY = utils.is_truthy(os.getenv("ENABLE_CONSISTENCY", "true"))
     ENABLE_RETRY       = utils.is_truthy(os.getenv("ENABLE_RETRY", "true"))
@@ -390,7 +394,7 @@ if __name__ == "__main__":
         output_file = build_output_path(
             ner_version=ner_ver,
             retrieval_mode=ret_mode,
-            ttl_version=TTL_VER,
+            ttl_version=TTL_VERSION,
             use_enriched=USE_ENRICHED,
             enable_consistency=en_cons,
             enable_retry=en_retry,
@@ -401,7 +405,7 @@ if __name__ == "__main__":
             ner_version=ner_ver,
             retrieval_mode=ret_mode,
             use_enriched=USE_ENRICHED,
-            ttl_version=TTL_VER,
+            ttl_version=TTL_VERSION,
             enable_consistency=en_cons,
             enable_retry=en_retry,
         )
