@@ -79,7 +79,7 @@ Categories:
     S_05_D:
       Q: "Which facts should I check to analyze t-shirts sales?"
       Nodes:
-        - ["t-shirts", "Product_Subtype", "Instance"]
+        - ["t-shirts", "Product_type", "Instance"]
       GT:
         Format: Set
         Truth: ["Shop_Ticket","Order","Invoice","Historical_Order"]
@@ -179,7 +179,7 @@ Categories:
       Nodes:
         - ["shop tickets", "Shop_Ticket"]
         - ["quantities", "Shop_Ticket_Quantity"]
-        - ["warehouse", "Warehouse_Warehouse"]
+        - ["warehouse countries", "Warehouse_Country"]
         - ["countries", "Geography_Country"]
         - ["brands", "Product_Brand"]
       GT:
@@ -191,7 +191,7 @@ Categories:
       Nodes:
         - ["DOS stores sales", "Shop_Ticket"]
         - ["quantities", "Shop_Ticket_Quantity"]
-        - ["logistic hubs", "Warehouse_Warehouse"]
+        - ["logistic hubs", "Warehouse_Country"]
         - ["nations", "Geography_Country"]
         - ["product trademarks", "Product_Brand"]
       GT:
@@ -204,7 +204,7 @@ Categories:
         - ["shop tickets", "Shop_Ticket"]
         - ["quantities", "Shop_Ticket_Quantity"]
         - ["Disney Toons merchandise", "Order_Merchandise_Type", "Instance"]
-        - ["warehouse", "Warehouse_Warehouse"]
+        - ["warehouse countries", "Warehouse_Country"]
         - ["countries", "Geography_Country"]
         - ["brands", "Product_Brand"]
       GT:
@@ -217,7 +217,7 @@ Categories:
         - ["DOS stores sales", "Shop_Ticket"]
         - ["quantities", "Shop_Ticket_Quantity"]
         - ["Winter Sports Apparel assortment", "Order_Merchandise_Type", "Instance"]
-        - ["logistic hubs", "Warehouse_Warehouse"]
+        - ["logistic hubs", "Warehouse_Country"]
         - ["nations", "Geography_Country"]
         - ["product trademarks", "Product_Brand"]
       GT:
