@@ -52,9 +52,9 @@ from rdflib.namespace import OWL, RDF, RDFS, XSD
 # Repository root: BASE_PATH if set (docker: /home or /llm4bi), otherwise derived from
 # the position of this file (<root>/src/main/graphBuilder/this_file.py).
 BASE = Path(os.getenv("BASE_PATH", Path(__file__).resolve().parents[3]))
-FILENAME = os.getenv("FILENAME", "DWateneo")  # TutorialIndyco / DWateneo / ...
+FILENAME = os.getenv("FILENAME", "TutorialIndyco")  # TutorialIndyco / DWateneo / ...
 ONTOLOGY_VERSION = 0  # Model Graph merged into the output
-KG_VERSION = 0  # suffix of the output file
+KG_VERSION = 2  # suffix of the output file
 
 # Use the name of the role/alias as arc label when the export gives no label but the
 # information would otherwise be lost (see _add_role_labels).
