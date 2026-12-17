@@ -79,7 +79,7 @@ Categories:
     S_05_D:
       Q: "Which facts should I check to analyze t-shirts sales?"
       Nodes:
-        - ["t-shirts", "Product_type", "Instance"]
+        - ["t-shirts", "Product_Type", "Instance"]
       GT:
         Format: Set
         Truth: ["Shop_Ticket","Order","Invoice","Historical_Order"]
